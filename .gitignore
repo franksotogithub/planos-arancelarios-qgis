@@ -1,0 +1,17 @@
+# Salidas generadas (PDFs)
+salida/
+
+# Backup de QGS/QPT previos a la reescritura
+_backup_original/
+
+# Auxiliares QGIS
+*.aux.xml
+*.qmd~
+
+# Python
+__pycache__/
+*.py[cod]
+
+# IDE
+.vscode/
+.idea/
