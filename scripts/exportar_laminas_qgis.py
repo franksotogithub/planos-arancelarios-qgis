@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """Exporta planos arancelarios a PDF usando QGIS (PyQGIS headless).
 
+Datos desde GeoPackage por distrito (data/{DIST}/planos_{DIST}.gpkg):
+  - Capas del distrito + vecinos (alrededores) migradas desde SHP
+  - Filtros por ubigeo/lamina via subset strings
+  - Extent de la lámina desde area_cuadrante
+
 Flujo:
-  1. Abre QGS/{distrito}.qgz
-  2. Oculta capas no-SHP (Google Satellite, io_recorrido)
-  3. Detecta láminas desde SHP/{distrito}/Area_cuadrante/c*_*.shp
-  4. Filtra visibilidad de capas por lámina (nombre de archivo)
-  5. Carga FORMATOS/PLANO_ARANCELARIO.qpt y setea labels + grid 3x3
-  6. Centra el mapa en el bbox de la lámina
-  7. Exporta PDF a salida/{distrito}_{lamina}.pdf
+  1. Abre QGS/{distrito}.qgz (CRS + config) y oculta todo lo que no sea GPKG
+  2. Detecta láminas desde el GPKG (area_cuadrante WHERE ubigeo)
+  3. Carga capas del GPKG con estilo copiado del SHP equivalente + subsets
+  4. Carga PLANO_ARANCELARIO.qpt, setea labels + grid 3x3
+  5. Centra mapa en bbox de la lámina, exporta PDF
 
 Uso (vía exportar.cmd):
   exportar.cmd --distrito HUANCAYO --lamina A1
@@ -17,7 +20,6 @@ Uso (vía exportar.cmd):
 from __future__ import print_function
 
 import argparse
-import glob
 import json
 import os
 import re
@@ -28,12 +30,44 @@ ROOT = os.path.dirname(SCRIPT_DIR)
 QGS_DIR = os.path.join(ROOT, "QGS")
 QPT_PATH = os.path.join(ROOT, "FORMATOS", "PLANO_ARANCELARIO.qpt")
 META_DIR = os.path.join(ROOT, "metadata")
-SHP_DIR = os.path.join(ROOT, "SHP")
+DATA_DIR = os.path.join(ROOT, "data")
 OUT_DIR = os.path.join(ROOT, "salida")
+
+# Evitar FutureWarning de GDAL 3.x sobre UseExceptions
+try:
+    from osgeo import ogr as _ogr0
+    _ogr0.DontUseExceptions()
+except Exception:
+    pass
 
 LAYOUT_NAME = "PLANO_ARANCELARIO"
 HIDE_ALWAYS = ("google satellite", "io_recorrido")
 MARGIN_PCT = 0.05
+
+# GPKG FC -> predicate para encontrar capa SHP del QGS cuyo estilo copiar
+# (el QGS trae capas SHP con nombres c120_a1, m1201010, etc.)
+def _is_lamina_layer(name):
+    return layer_lamina(name) is not None
+
+
+FC_STYLE_PRED = {
+    "area_cuadrante": lambda n: _is_lamina_layer(n) and n.startswith("c"),
+    "area_empalme": lambda n: _is_lamina_layer(n) and n.startswith("e"),
+    "equipamiento": lambda n: not _is_lamina_layer(n) and n.startswith("e"),
+    "pto_cuadrante": lambda n: _is_lamina_layer(n) and n.startswith("p"),
+    "area_verde": lambda n: not _is_lamina_layer(n) and n.startswith("p"),
+    "coord_xy": lambda n: _is_lamina_layer(n) and n.startswith("v"),
+    "coord_xy_pt": lambda n: _is_lamina_layer(n) and n.startswith("m"),
+    "manzanas": lambda n: not _is_lamina_layer(n) and n.startswith("m"),
+    "asentamiento": lambda n: n.startswith("h"),
+    "capa_auxiliar": lambda n: n.startswith("cl"),
+    "capa_rural": lambda n: n.startswith("r"),
+    "capa_zonifica": lambda n: n.startswith(("t", "z")),
+    "capa_zonifica_poly": lambda n: n.startswith(("t", "z")),
+    "limite_distri": lambda n: "limite" in n.lower(),
+    "arancel": lambda n: n.lower() == "arancel",
+    "arancel_etiqueta": lambda n: "etiqueta" in n.lower(),
+}
 
 
 def log(msg):
@@ -42,18 +76,49 @@ def log(msg):
 
 
 # ---------------------------------------------------------------------------
-# Láminas / grid
+# GPKG helpers
 # ---------------------------------------------------------------------------
 
+def gpkg_path(distrito):
+    return os.path.join(DATA_DIR, distrito, "planos_{}.gpkg".format(distrito))
+
+
+def load_metadata(distrito):
+    path = os.path.join(META_DIR, "{}.json".format(distrito))
+    if not os.path.exists(path):
+        raise SystemExit("Metadata no encontrada: {}".format(path))
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def detect_laminas(distrito):
-    """Láminas del distrito desde nombres de shapefile: c120_a1.shp -> A1."""
-    pattern = os.path.join(SHP_DIR, distrito, "Area_cuadrante", "c*_*.shp")
+    """Láminas del distrito desde el GPKG (area_cuadrante WHERE ubigeo)."""
+    from osgeo import ogr
+
+    gpkg = gpkg_path(distrito)
+    if not os.path.exists(gpkg):
+        raise SystemExit("GPKG no encontrado: {} (ejecute migrar.cmd)".format(gpkg))
+    meta = load_metadata(distrito)
+    ubigeo = meta["ubigeo"]
+
+    ds = ogr.Open(gpkg)
+    if ds is None:
+        raise SystemExit("No se pudo abrir " + gpkg)
+    lyr = ds.GetLayerByName("area_cuadrante")
+    if lyr is None:
+        ds = None
+        return []
     laminas = set()
-    for path in glob.glob(pattern):
-        base = os.path.splitext(os.path.basename(path))[0]
-        m = re.match(r"c\d+_(.+)$", base, re.I)
-        if m:
-            laminas.add(m.group(1).upper())
+    lyr.SetAttributeFilter("ubigeo = '{}'".format(ubigeo))
+    for f in lyr:
+        try:
+            v = f.GetField("lamina")
+        except Exception:
+            v = None
+        if v:
+            laminas.add(str(v).upper())
+    lyr.SetAttributeFilter(None)
+    ds = None
     return sorted(laminas)
 
 
@@ -71,7 +136,6 @@ def compute_grid(current, available):
     Returns dict {(dr, dc): display_code_or_None}
       dr: +1 arriba, 0 centro, -1 abajo
       dc: -1 izq, 0 centro, +1 der
-    Centro (0,0) siempre es la actual si existe en available.
     """
     clean = current.replace("-", "").upper()
     available_clean = {a.replace("-", "").upper() for a in available}
@@ -81,7 +145,6 @@ def compute_grid(current, available):
     if not m:
         return {}
     col_letter, row_num = m.group(1), int(m.group(2))
-    # Solo primera letra para distritos actuales (A-Z); multi-letra se toma completo
     col_index = ord(col_letter[0]) - ord("A")
 
     grid = {}
@@ -101,91 +164,15 @@ def compute_grid(current, available):
 
 
 def layer_lamina(name):
-    """Si el nombre de capa termina en _A1/_b2 -> código de lámina; si no None."""
+    """Si el nombre termina en _A1/_b2 -> código de lámina; si no None."""
     m = re.search(r"_([A-Za-z]+\d+)$", name or "")
     if m:
         return m.group(1).upper()
     return None
 
 
-def ensure_lamina_layers(project, distrito, lamina):
-    """Carga shapes de la lámina que falten en el proyecto (estilo del hermano).
-
-    El QGS puede no traer todas las láminas (ej. LAGUNAS solo tiene A1).
-    Regla: solo se añade un shape `X_{lamina}` si el proyecto ya tiene
-    `X_{otra_lamina}` (mismo prefijo) — así se respeta el set de capas
-    curado del QGS (no se meten e*/m* si el QGS nunca los usó).
-    """
-    from qgis.core import QgsVectorLayer
-    from qgis.PyQt.QtXml import QDomDocument
-
-    lam = lamina.replace("-", "").upper()
-    existing = {l.name(): l for l in project.mapLayers().values()}
-
-    # Prefijos de capas con lámina ya presentes en el proyecto
-    prefixes = set()
-    for name in existing:
-        if layer_lamina(name):
-            prefixes.add(name.rsplit("_", 1)[0])
-
-    added = []
-    base = os.path.join(SHP_DIR, distrito)
-    if not os.path.isdir(base):
-        return added
-    for folder in sorted(os.listdir(base)):
-        fpath = os.path.join(base, folder)
-        if not os.path.isdir(fpath):
-            continue
-        for shp in sorted(glob.glob(os.path.join(fpath, "*.shp"))):
-            name = os.path.splitext(os.path.basename(shp))[0]
-            if layer_lamina(name) != lam:
-                continue
-            if name in existing:
-                continue
-            prefix = name.rsplit("_", 1)[0]
-            if prefix not in prefixes:
-                continue  # el QGS no usa este tipo de capa por lámina
-            # Hermano: mismo prefijo, otra lámina
-            sibling = None
-            for oname, olyr in existing.items():
-                if (oname.rsplit("_", 1)[0] == prefix
-                        and layer_lamina(oname) != lam):
-                    sibling = olyr
-                    break
-            vl = QgsVectorLayer(shp, name, "ogr")
-            if not vl.isValid():
-                log("  WARNING: shape inválido: {}".format(shp))
-                continue
-            if sibling is not None:
-                doc = QDomDocument()
-                sibling.exportNamedStyle(doc)
-                vl.importNamedStyle(doc)
-            project.addMapLayer(vl, True)
-            node = project.layerTreeRoot().findLayer(vl)
-            if node:
-                node.setItemVisibilityChecked(False)
-            existing[name] = vl
-            added.append(name)
-
-    if added:
-        log("Capas añadidas al proyecto: {}".format(", ".join(added)))
-    return added
-
-
 # ---------------------------------------------------------------------------
-# Metadata
-# ---------------------------------------------------------------------------
-
-def load_metadata(distrito):
-    path = os.path.join(META_DIR, "{}.json".format(distrito))
-    if not os.path.exists(path):
-        raise SystemExit("Metadata no encontrada: {}".format(path))
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
-
-# ---------------------------------------------------------------------------
-# PyQGIS
+# PyQGIS — proyecto y capas GPKG
 # ---------------------------------------------------------------------------
 
 def init_qgis():
@@ -207,77 +194,152 @@ def open_project(distrito):
     return project
 
 
-def hide_non_shp_layers(project):
-    """Oculta Google Satellite, io_rutas y cualquier capa no deseada."""
-    from qgis.core import QgsMapLayer
+def hide_non_gpkg_layers(project):
+    """Oculta todo lo que no sea una capa del GPKG (SHPs viejos, Satellite, io_recorrido)."""
     root = project.layerTreeRoot()
     hidden = []
     for layer in project.mapLayers().values():
-        name = (layer.name() or "").lower()
-        if any(h in name for h in HIDE_ALWAYS):
-            node = root.findLayer(layer)
-            if node:
-                node.setItemVisibilityChecked(False)
-            hidden.append(layer.name())
-    if hidden:
-        log("Capas ocultas: {}".format(", ".join(hidden)))
-
-
-def apply_layer_visibility(project, distrito, lamina):
-    """Solo capas de la lámina + capas distrito (sin sufijo de lámina)."""
-    from qgis.core import QgsProject
-    root = project.layerTreeRoot()
-    lam = lamina.replace("-", "").upper()
-    shown, hidden = [], []
-    for layer in project.mapLayers().values():
-        name = layer.name() or ""
-        lname = name.lower()
-        if any(h in lname for h in HIDE_ALWAYS):
-            continue  # ya oculta
-        cap_lam = layer_lamina(name)
-        if cap_lam is None:
-            # Capa distrito (m*, h*, e*, cl*, p*1010, etc.) -> visible
-            visible = True
-        else:
-            visible = (cap_lam == lam)
+        src = layer.source() or ""
+        if ".gpkg" in src and "|layername=" in src:
+            continue  # capa GPKG -> no tocar
         node = root.findLayer(layer)
         if node:
-            node.setItemVisibilityChecked(visible)
-        (shown if visible else hidden).append(name)
-    log("Capas visibles ({}): {}".format(len(shown), ", ".join(sorted(shown))))
+            node.setItemVisibilityChecked(False)
+        hidden.append(layer.name())
     if hidden:
-        log("Capas ocultas por lámina ({}): {}".format(len(hidden), ", ".join(sorted(hidden))))
+        log("Capas ocultas (SHP/otros): {}".format(", ".join(sorted(hidden))))
+
+
+def _build_style_map(project):
+    """Mapea FC del GPKG -> QDomDocument de estilo copiado del SHP del QGS."""
+    from qgis.PyQt.QtXml import QDomDocument
+
+    style_map = {}
+    layers = list(project.mapLayers().values())
+    for fc, pred in FC_STYLE_PRED.items():
+        for lyr in layers:
+            name = lyr.name() or ""
+            if ".gpkg" in (layer_src(lyr) or ""):
+                continue
+            try:
+                if pred(name):
+                    doc = QDomDocument()
+                    lyr.exportNamedStyle(doc)
+                    style_map[fc] = doc
+                    break
+            except Exception:
+                continue
+    return style_map
+
+
+def layer_src(lyr):
+    try:
+        return lyr.source() or ""
+    except Exception:
+        return ""
+
+
+def load_gpkg_layers(project, distrito, lamina):
+    """Carga/actualiza capas del GPKG con subset por lámina + vecinos visibles.
+
+    Reglas de subset:
+      - capas con campo lamina: (ubigeo=dist AND lamina=lam) OR ubigeo<>dist
+        (propia filtrada por lámina; vecinos siempre visibles = alrededores)
+      - capas sin lamina (manzanas, etc.): sin subset (todo visible)
+    """
+    from qgis.core import QgsVectorLayer
+    from osgeo import gdal
+
+    gpkg = gpkg_path(distrito)
+    if not os.path.exists(gpkg):
+        raise SystemExit("GPKG no encontrado: {}".format(gpkg))
+    meta = load_metadata(distrito)
+    ubigeo = meta["ubigeo"]
+    lam = lamina.replace("-", "").upper()
+
+    style_map = _build_style_map(project)
+    existing = {l.name(): l for l in project.mapLayers().values()}
+
+    # Descubrir FCs del GPKG
+    from osgeo import ogr
+    ds = ogr.Open(gpkg)
+    fc_names = [ds.GetLayer(i).GetName() for i in range(ds.GetLayerCount())]
+    ds = None
+
+    # Silenciar ruido SQLite de GDAL al combinar subset+leyenda (no fatal)
+    gdal.PushErrorHandler("CPLQuietErrorHandler")
+    shown = []
+    try:
+        for fc in fc_names:
+            if fc in existing and ".gpkg" in layer_src(existing[fc]):
+                vl = existing[fc]
+            else:
+                uri = "{}|layername={}".format(gpkg, fc)
+                vl = QgsVectorLayer(uri, fc, "ogr")
+                if not vl.isValid():
+                    log("  WARNING: capa inválida en GPKG: {}".format(fc))
+                    continue
+                # estilo desde SHP equivalente
+                if fc in style_map:
+                    try:
+                        vl.importNamedStyle(style_map[fc])
+                    except Exception:
+                        pass
+                project.addMapLayer(vl, True)
+                existing[fc] = vl
+
+            # subset (antes de pedir conteos a la leyenda)
+            has_lamina = vl.fields().indexOf("lamina") >= 0
+            if has_lamina:
+                subset = "(ubigeo = '{u}' AND lamina = '{l}') OR ubigeo <> '{u}'".format(
+                    u=ubigeo, l=lam
+                )
+            else:
+                subset = ""
+            try:
+                vl.setSubsetString(subset)
+            except Exception:
+                pass
+
+            node = project.layerTreeRoot().findLayer(vl)
+            if node:
+                node.setItemVisibilityChecked(True)
+            shown.append(fc)
+    finally:
+        gdal.PopErrorHandler()
+
+    log("Capas GPKG visibles ({}): {}".format(len(shown), ", ".join(sorted(shown))))
+    return shown
 
 
 def lamina_extent(project, distrito, lamina):
-    """BBox de Area_cuadrante de la lámina, con margen, en CRS del proyecto."""
+    """BBox de area_cuadrante del distrito+lámina, con margen, en CRS del proyecto."""
     from qgis.core import (
         QgsVectorLayer,
         QgsRectangle,
         QgsCoordinateTransform,
-        QgsProject,
     )
+
+    gpkg = gpkg_path(distrito)
+    meta = load_metadata(distrito)
+    ubigeo = meta["ubigeo"]
     lam = lamina.replace("-", "").upper()
-    shp = os.path.join(SHP_DIR, distrito, "Area_cuadrante")
-    # buscar c*_a1.shp (case-insensitive)
-    matches = [
-        p for p in glob.glob(os.path.join(shp, "c*_*.shp"))
-        if layer_lamina(os.path.splitext(os.path.basename(p))[0]) == lam
-    ]
-    if not matches:
-        raise SystemExit(
-            "No se encontró shape de cuadrante para lámina {} en {}".format(lamina, shp))
-    path = matches[0]
-    vl = QgsVectorLayer(path, "extent_{}".format(lam), "ogr")
+
+    uri = "{}|layername=area_cuadrante".format(gpkg)
+    vl = QgsVectorLayer(uri, "extent_{}".format(lam), "ogr")
     if not vl.isValid():
-        raise SystemExit("Shape inválido: {}".format(path))
-    ext = vl.extent()  # en CRS de la capa (UTM)
-    # Transformar a CRS del proyecto si difiere
+        raise SystemExit("No se pudo abrir area_cuadrante de " + gpkg)
+    vl.setSubsetString("ubigeo = '{}' AND lamina = '{}'".format(ubigeo, lam))
+    ext = vl.extent()
+    if ext.isEmpty() or ext.width() == 0:
+        raise SystemExit(
+            "Sin datos en area_cuadrante para {} {}".format(distrito, lamina))
+
     project_crs = project.crs()
     if vl.crs() != project_crs:
         xform = QgsCoordinateTransform(vl.crs(), project_crs, project)
         ext = xform.transformBoundingBox(ext)
-    # Margen %
+
     w, h = ext.width(), ext.height()
     mx, my = w * MARGIN_PCT, h * MARGIN_PCT
     ext = QgsRectangle(ext.xMinimum() - mx, ext.yMinimum() - my,
@@ -287,12 +349,12 @@ def lamina_extent(project, distrito, lamina):
     return ext
 
 
-def load_layout(project):
-    """Carga el template maestro como layout nuevo (reemplaza si existe).
+# ---------------------------------------------------------------------------
+# Layout (QPT) — sin cambios respecto a la versión SHP
+# ---------------------------------------------------------------------------
 
-    API QGIS 3.x: se crea un QgsPrintLayout vacío, se añade al manager y
-    se usa QgsLayout.loadFromTemplate(document, context, clearExisting).
-    """
+def load_layout(project):
+    """Carga el template maestro como layout nuevo (reemplaza si existe)."""
     from qgis.PyQt.QtXml import QDomDocument
     from qgis.core import QgsPrintLayout, QgsReadWriteContext
 
@@ -300,7 +362,6 @@ def load_layout(project):
         raise SystemExit("Template no encontrado: {}".format(QPT_PATH))
 
     lm = project.layoutManager()
-    # Quitar layout previo con el mismo nombre
     for lay in list(lm.layouts()):
         if lay.name() == LAYOUT_NAME:
             lm.removeLayout(lay)
@@ -327,9 +388,8 @@ def load_layout(project):
 def _fix_picture_paths(layout, project):
     """Rutas absolutas para las imágenes (firmas/icono).
 
-    loadFromTemplate deja rutas relativas ('../VALORES ARANCELARIOS/...')
-    que QGIS no resuelve contra el home del proyecto -> isMissingImage=True.
-    Se convierten a absolutas usando el homePath del proyecto (QGS/).
+    loadFromTemplate deja rutas relativas que QGIS no resuelve ->
+    isMissingImage=True; sin este fix las firmas no salen en el PDF.
     """
     from qgis.core import QgsLayoutItemPicture
     home = project.homePath() or os.path.dirname(project.fileName())
@@ -368,7 +428,6 @@ def set_label(layout, item_id, text):
 
 
 def apply_labels(layout, meta, lamina_display):
-    from qgis.core import QgsLayoutItemLabel  # noqa: F401 (type check opcional)
     pairs = [
         ("lbl_distrito", "DISTRITO: {}".format(meta["distrito"])),
         ("lbl_provincia", "PROVINCIA: {}".format(meta["provincia"])),
@@ -390,18 +449,12 @@ def apply_labels(layout, meta, lamina_display):
 
 
 def apply_grid(layout, current_display, grid):
-    """Escribe el grid 3x3 en lbl_grid_r{dr+1}c{dc+2}.
-
-    Mapeo de offsets a ids del template:
-      dr: +1 arriba -> r2, 0 centro -> r1, -1 abajo -> r0   (r = dr+1)
-      dc: -1 izq    -> c1, 0 centro -> c2, +1 der  -> c3   (c = dc+2)
-    """
+    """Escribe el grid 3x3 en lbl_grid_r{dr+1}c{dc+2}."""
     ok = 0
     for dr in (1, 0, -1):
         for dc in (-1, 0, 1):
             slot = "lbl_grid_r{}c{}".format(dr + 1, dc + 2)
             text = grid.get((dr, dc)) or ""
-            # Centro: forzar lámina actual aunque compute_grid falle
             if dr == 0 and dc == 0:
                 text = current_display
             if set_label(layout, slot, text):
@@ -415,14 +468,12 @@ def set_map_extent(layout, extent):
     main_map = None
     for item in layout.items():
         if isinstance(item, QgsLayoutItemMap):
-            # rect() en mm; el mapa principal es el más ancho
             if main_map is None or item.rect().width() > main_map.rect().width():
                 main_map = item
     if main_map is None:
         log("WARNING: no se encontró item Map en el layout")
         return False
     main_map.setExtent(extent)
-    # Asegurar que sigue al proyecto (no layer set fijo)
     try:
         main_map.setKeepLayerSet(False)
     except Exception:
@@ -442,7 +493,6 @@ def export_pdf(layout, distrito, lamina):
     settings = QgsLayoutExporter.PdfExportSettings()
     settings.dpi = 300
     result = exporter.exportToPdf(out_path, settings)
-    # ExportResult: 0 = Success
     if int(result) != 0:
         log("ERROR exportToPdf result={}".format(result))
         return None
@@ -458,8 +508,7 @@ def exportar_lamina(project, distrito, meta, lamina):
     lam_display = display_lamina(lamina)
     log("\n=== {} lámina {} ({}) ===".format(distrito, lamina, lam_display))
 
-    ensure_lamina_layers(project, distrito, lamina)
-    apply_layer_visibility(project, distrito, lamina)
+    load_gpkg_layers(project, distrito, lamina)
     extent = lamina_extent(project, distrito, lamina)
 
     layout = load_layout(project)
@@ -475,9 +524,9 @@ def exportar_lamina(project, distrito, meta, lamina):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Exporta planos arancelarios a PDF (QGIS/PyQGIS)")
+        description="Exporta planos arancelarios a PDF (QGIS/PyQGIS + GeoPackage)")
     parser.add_argument("--distrito", required=True,
-                        help="Nombre de distrito (carpeta en QGS/ y SHP/)")
+                        help="Nombre de distrito (QGS/ y data/)")
     parser.add_argument("--lamina", default=None,
                         help="Lámina (ej: A1, B2). Ignorada con --todas")
     parser.add_argument("--todas", action="store_true",
@@ -487,11 +536,16 @@ def main():
     args = parser.parse_args()
 
     distrito = args.distrito.upper()
+    gpkg = gpkg_path(distrito)
+    if not os.path.exists(gpkg):
+        raise SystemExit(
+            "GPKG no encontrado: {}\nEjecute: scripts\\migrar.cmd --distrito {}".format(
+                gpkg, distrito))
+
     laminas = detect_laminas(distrito)
     if not laminas:
         raise SystemExit(
-            "No hay láminas en {}/Area_cuadrante".format(
-                os.path.join(SHP_DIR, distrito)))
+            "No hay láminas en {} (area_cuadrante vacío para el ubigeo)".format(gpkg))
 
     if args.listar:
         print("Láminas de {}: {}".format(distrito, ", ".join(laminas)))
@@ -513,7 +567,7 @@ def main():
     qgs_app = init_qgis()
     try:
         project = open_project(distrito)
-        hide_non_shp_layers(project)
+        hide_non_gpkg_layers(project)
         results = []
         for lam in targets:
             path = exportar_lamina(project, distrito, meta, lam)

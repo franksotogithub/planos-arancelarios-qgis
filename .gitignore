@@ -4,6 +4,12 @@ salida/
 # Backup de QGS/QPT previos a la reescritura
 _backup_original/
 
+# Catálogo completo copiado de planos-arancelarios (2.8 GB, regenerable)
+shapes-plans-arancelarios/
+
+# GeoPackages derivados de SHP (regenerar con scripts\migrar.cmd)
+data/
+
 # Auxiliares QGIS
 *.aux.xml
 *.qmd~
