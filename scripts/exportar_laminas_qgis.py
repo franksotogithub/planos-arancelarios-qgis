@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Exporta planos arancelarios a PDF usando QGIS (PyQGIS headless).
 
-Datos desde GeoPackage por distrito (data/{DIST}/planos_{DIST}.gpkg):
-  - Capas del distrito + vecinos (alrededores) migradas desde SHP
+Datos desde UN GeoPackage (data/planos_qgis.gpkg):
+  - Todos los distritos migrados desde SHP en un solo archivo
   - Filtros por ubigeo/lamina via subset strings
+  - Vecinos (metadata.vecinos) visibles como alrededores
   - Extent de la lámina desde area_cuadrante
 
 Flujo:
@@ -32,6 +33,7 @@ QPT_PATH = os.path.join(ROOT, "FORMATOS", "PLANO_ARANCELARIO.qpt")
 META_DIR = os.path.join(ROOT, "metadata")
 DATA_DIR = os.path.join(ROOT, "data")
 OUT_DIR = os.path.join(ROOT, "salida")
+GPKG_PATH = os.path.join(DATA_DIR, "planos_qgis.gpkg")
 
 # Evitar FutureWarning de GDAL 3.x sobre UseExceptions
 try:
@@ -76,11 +78,12 @@ def log(msg):
 
 
 # ---------------------------------------------------------------------------
-# GPKG helpers
+# GPKG helpers (archivo único data/planos_qgis.gpkg)
 # ---------------------------------------------------------------------------
 
-def gpkg_path(distrito):
-    return os.path.join(DATA_DIR, distrito, "planos_{}.gpkg".format(distrito))
+def gpkg_path(distrito=None):
+    """Ruta al GPKG único. distrito se ignora (mantenido por compatibilidad)."""
+    return GPKG_PATH
 
 
 def load_metadata(distrito):
@@ -240,22 +243,28 @@ def layer_src(lyr):
 
 
 def load_gpkg_layers(project, distrito, lamina):
-    """Carga/actualiza capas del GPKG con subset por lámina + vecinos visibles.
+    """Carga/actualiza capas del GPKG único con subset por lámina + vecinos.
 
-    Reglas de subset:
-      - capas con campo lamina: (ubigeo=dist AND lamina=lam) OR ubigeo<>dist
-        (propia filtrada por lámina; vecinos siempre visibles = alrededores)
-      - capas sin lamina (manzanas, etc.): sin subset (todo visible)
+    Reglas de subset (GPKG único con todos los distritos):
+      - capas con campo lamina: (ubigeo=dist AND lamina=lam) OR ubigeo IN (vecinos)
+        (propia filtrada por lámina; vecinos visibles = alrededores)
+      - capas sin lamina (manzanas, etc.): ubigeo=dist OR ubigeo IN (vecinos)
     """
     from qgis.core import QgsVectorLayer
     from osgeo import gdal
 
-    gpkg = gpkg_path(distrito)
+    gpkg = gpkg_path()
     if not os.path.exists(gpkg):
-        raise SystemExit("GPKG no encontrado: {}".format(gpkg))
+        raise SystemExit("GPKG no encontrado: {} (ejecute migrar.cmd)".format(gpkg))
     meta = load_metadata(distrito)
     ubigeo = meta["ubigeo"]
     lam = lamina.replace("-", "").upper()
+    vecinos = meta.get("vecinos") or []
+    vecinos = [v.upper() for v in vecinos if v.upper() != ubigeo]
+
+    # Lista SQL de ubigeos visibles: distrito actual + vecinos
+    visibles = [ubigeo] + vecinos
+    in_list = ", ".join("'{}'".format(v) for v in visibles)
 
     style_map = _build_style_map(project)
     existing = {l.name(): l for l in project.mapLayers().values()}
@@ -288,14 +297,14 @@ def load_gpkg_layers(project, distrito, lamina):
                 project.addMapLayer(vl, True)
                 existing[fc] = vl
 
-            # subset (antes de pedir conteos a la leyenda)
+            # subset
             has_lamina = vl.fields().indexOf("lamina") >= 0
             if has_lamina:
-                subset = "(ubigeo = '{u}' AND lamina = '{l}') OR ubigeo <> '{u}'".format(
-                    u=ubigeo, l=lam
+                subset = "(ubigeo = '{u}' AND lamina = '{l}') OR ubigeo IN ({vis})".format(
+                    u=ubigeo, l=lam, vis=in_list
                 )
             else:
-                subset = ""
+                subset = "ubigeo IN ({vis})".format(vis=in_list)
             try:
                 vl.setSubsetString(subset)
             except Exception:
@@ -309,6 +318,8 @@ def load_gpkg_layers(project, distrito, lamina):
         gdal.PopErrorHandler()
 
     log("Capas GPKG visibles ({}): {}".format(len(shown), ", ".join(sorted(shown))))
+    if vecinos:
+        log("Vecinos visibles: {}".format(", ".join(vecinos)))
     return shown
 
 

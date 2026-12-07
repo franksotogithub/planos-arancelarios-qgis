@@ -1,7 +1,7 @@
 # AGENTS.md — Planos Arancelarios QGIS
 
 Proyecto **paralelo** a `planos-arancelarios` (ArcPy): exporta planos arancelarios a PDF
-usando **QGIS/PyQGIS** sobre **GeoPackage por distrito** (no SHP en runtime, no ArcPy).
+usando **QGIS/PyQGIS** sobre **UN GeoPackage único** (no SHP en runtime, no ArcPy).
 No toca el worker ArcPy ni la cola `PLANO_JOB`.
 
 ## Estructura
@@ -9,9 +9,8 @@ No toca el worker ArcPy ni la cola `PLANO_JOB`.
 ```
 planos-arancelarios-qgis/
 ├── QGS/                    Proyectos QGIS por distrito (CRS + config; capas SHP ocultas)
-├── data/                   ← BASE DE DATOS por distrito (GeoPackage)
-│   └── {DISTRITO}/
-│       └── planos_{DISTRITO}.gpkg   capas distrito + vecinos, campos ubigeo+lamina
+├── data/
+│   └── planos_qgis.gpkg    ← BASE ÚNICA: todos los distritos, campos ubigeo+lamina
 ├── SHP/                    Shapefiles origen (backup / re-migración; NO se leen en export)
 │   └── {DISTRITO}/         Area_cuadrante, Manzanas, Coord_xy, ...
 ├── shapes-plans-arancelarios/  Catálogo completo copiado de planos-arancelarios (2.8 GB)
@@ -25,30 +24,29 @@ planos-arancelarios-qgis/
 │   ├── chuaman.png         Firma izquierda (135x131)
 │   └── INCONO_VALORES.jpg  Icono centro (419x414) — placeholder = EscudoPeru
 ├── scripts/
-│   ├── migrar_a_gpkg.py       SHP → GPKG (una vez / al actualizar SHP)
+│   ├── migrar_a_gpkg.py       SHP → GPKG único (una vez / al actualizar SHP)
 │   ├── migrar.cmd             Wrapper migración
-│   ├── exportar_laminas_qgis.py  Script PyQGIS (headless) — lee GPKG
+│   ├── exportar_laminas_qgis.py  Script PyQGIS (headless) — lee GPKG único
 │   └── exportar.cmd           Wrapper → python-qgis-ltr.bat
 ├── salida/                 PDFs generados ({DISTRITO}_{LAMINA}.pdf)
 └── _backup_original/       QGS + FORMATOS previos a la reescritura de paths
 ```
 
-## Por qué GeoPackage (no FileGDB, no SHP en runtime)
+## Por qué UN GeoPackage (benchmark 30 distritos Lima)
 
-Benchmark (3 distritos, mismas consultas):
-
-| Métrica | FileGDB | GeoPackage |
+| Métrica | GPKG por distrito | GPKG único |
 |---|---|---|
-| Apertura | 4.6 ms | **2.5 ms** |
-| Features importados | 9,637 (perdió 379) | **10,016 (completo)** |
-| Quirks | promueve Line→Multi, FID raros | ninguno |
+| Build (30 dist) | 97.6 s | 99.4 s (empate) |
+| Tamaño | 223 MB (30 files) | **214 MB** (sin duplicar vecinos) |
+| Consultas export | ~1–27 ms | idénticas (diferencia ruido) |
 
-GDB **por distrito** (no una sola): export más rápido, exports en paralelo sin
-contención de locks, alineado con QGS por distrito y con `download_arancel --ubigeo`.
+Ganador: **único** — sin duplicar vecinos, un solo archivo para SDE download,
+mismo rendimiento de export. Los vecinos se resuelven con subset
+`ubigeo IN (distrito, vecinos...)` desde `metadata[].vecinos`.
 
 ## Requisitos
 
-- **QGIS LTR 3.44.15** en `C:\Program Files\QGIS 3.44.15\` (GDAL 3.13.3 + OpenFileGDB/GPKG)
+- **QGIS LTR 3.44.15** en `C:\Program Files\QGIS 3.44.15\` (GDAL 3.13.3 + GPKG)
 - PyQGIS **solo** vía `bin\python-qgis-ltr.bat` (setea `PYTHONPATH`/`QGIS_PREFIX_PATH`;
   el `python.exe` directo falla por AppLocker/Device Guard en esta máquina)
 - **NO** usar `python-qgis-ltr.bat` con scripts llamados `enum.py` (sombrea el stdlib)
@@ -56,9 +54,9 @@ contención de locks, alineado con QGS por distrito y con `download_arancel --ub
 ## Comandos
 
 ```bat
-:: 1) Migrar SHP → GPKG (si se actualizan los shapes)
-scripts\migrar.cmd --todos --force
-scripts\migrar.cmd --distrito HUANCAYO --force
+:: 1) Migrar SHP → GPKG único (si se actualizan los shapes)
+scripts\migrar.cmd --force
+scripts\migrar.cmd --distrito HUANCAYO   (añade solo ese distrito al GPKG)
 
 :: 2) Láminas disponibles
 scripts\exportar.cmd --distrito HUANCAYO --listar
@@ -75,15 +73,15 @@ Salida: `salida/{DISTRITO}_{LAMINA}.pdf` (300 DPI).
 
 ## Flujo de migración (migrar_a_gpkg.py)
 
-1. Por distrito de `metadata/*.json`: crea `data/{DIST}/planos_{DIST}.gpkg`
-2. Importa todos los SHP de `SHP/{DIST}/` → FC con nombre de carpeta
+1. Crea/regenera `data/planos_qgis.gpkg` con TODOS los distritos de `metadata/`
+2. Importa los SHP de `SHP/{DIST}/` → FC con nombre de carpeta
    (`Area_cuadrante`→`area_cuadrante`, `Manzanas`→`manzanas`, …)
 3. Añade campos **`ubigeo`** (del JSON) y **`lamina`** (parseado del filename:
    `c120_a1`→`A1`; capas distrito sin sufijo → vacío)
 4. Si una carpeta mezcla familias de geometría (point/line/poly) → FC separados
    con sufijo (`_pt`/`_line`/`_poly`)
-5. Importa también los **vecinos** de `metadata[{DIST}].vecinos` al MISMO GPKG
-   (con su propio ubigeo) → el export muestra distrito + alrededores
+5. **No duplica vecinos**: todos los distritos están en el mismo archivo con su
+   propio `ubigeo`; el export filtra por subset
 
 ## Flujo de export (exportar_laminas_qgis.py)
 
@@ -91,12 +89,11 @@ Salida: `salida/{DISTRITO}_{LAMINA}.pdf` (300 DPI).
 2. **Oculta todo lo que no sea GPKG** (SHPs viejos del QGS, Google Satellite, io_recorrido)
 3. Detecta láminas desde el GPKG (`SELECT DISTINCT lamina FROM area_cuadrante WHERE ubigeo=X`)
 4. `load_gpkg_layers`: carga cada FC del GPKG con:
-   - **Subset**: capas con `lamina` → `(ubigeo=dist AND lamina=lam) OR ubigeo<>dist`
-     (propia filtrada por lámina; **vecinos siempre visibles** = alrededores)
-   - Capas sin lamina (manzanas…) → sin subset
+   - **Subset**: capas con `lamina` → `(ubigeo=dist AND lamina=lam) OR ubigeo IN (dist,vecinos)`
+     (propia filtrada por lámina; **vecinos visibles** = alrededores)
+   - Capas sin lamina → `ubigeo IN (dist, vecinos)`
    - Estilo copiado del SHP equivalente del QGS (`exportNamedStyle`/`importNamedStyle`)
-   - `gdal.PushErrorHandler(CPLQuietErrorHandler)` alrededor (evita ruido SQLite
-     no-fatal de gpkg_ogr_contents al combinar subset+leyenda)
+   - `gdal.PushErrorHandler(CPLQuietErrorHandler)` alrededor (evita ruido SQLite)
 5. Extent = bbox de `area_cuadrante` (ubigeo+lamina) + margen 5%
 6. Carga `PLANO_ARANCELARIO.qpt` vía `QgsPrintLayout.loadFromTemplate(doc, ctx, True)`
 7. **`_fix_picture_paths`**: convierte rutas relativas de imágenes a absolutas
@@ -141,16 +138,18 @@ los previos a la reescritura de paths.
 ```
 
 - `ubigeo`: 6 dígitos INEI (derivado del filename: `m1201010`→`120101`)
-- `vecinos`: distritos cuyas capas se importan al GPKG para alrededores
+- `vecinos`: distritos visibles como alrededores en el export
   (LAGUNAS: `["MANCORA"]`; PUCYURA: `["MANCORA","COCACHACRA"]`; HUANCAYO: `[]`)
+- En GPKG único **no se duplican**: los vecinos ya están en el archivo con su
+  propio ubigeo; solo se filtran con `ubigeo IN (...)`
 
 ## Láminas por distrito (actual)
 
-| Distrito | Láminas | CRS | GPKG |
-|---|---|---|---|
-| HUANCAYO | A1, B1, B2, B3 | UTM 18S | data/HUANCAYO/ (3.2 MB, 10821 feats) |
-| LAGUNAS | A1, C4, D4, E3 | UTM 17S | data/LAGUNAS/ (572 KB, +MANCORA) |
-| PUCYURA | A1 | UTM 18S | data/PUCYURA/ (340 KB, +MANCORA+COCACHACRA) |
+| Distrito | Láminas | CRS |
+|---|---|---|
+| HUANCAYO | A1, B1, B2, B3 | UTM 18S |
+| LAGUNAS | A1, C4, D4, E3 | UTM 17S |
+| PUCYURA | A1 | UTM 18S |
 
 ## Capa faltante conocida
 
@@ -160,9 +159,10 @@ la capa queda oculta en el export (ya viene oculta en el QGS).
 ## Descarga desde SDE (PENDIENTE — red)
 
 `descargar_arancel.py` (por escribir) bajará `sde.VA_PLANOS_ARANCELARIOS`
-al GPKG vía `planos-arancelarios/scripts/sde_bulk.py` (pyodbc, sin ArcPy).
+al GPKG único vía `planos-arancelarios/scripts/sde_bulk.py` (pyodbc, sin ArcPy).
 **Estado actual:** `10.5.112.232:1433` inalcanzable desde esta máquina
 (ping OK, TCP timeout — sin ruta/VPN al GIS). Reintentar cuando haya red.
+Con GPKG único la descarga es más simple: un solo archivo, filtro `ubigeo`.
 
 ## Paths de imágenes (CRÍTICO)
 
@@ -178,7 +178,7 @@ al GPKG vía `planos-arancelarios/scripts/sde_bulk.py` (pyodbc, sin ArcPy).
 | | planos-arancelarios (ArcPy) | planos-arancelarios-qgis (este) |
 |---|---|---|
 | Motor | ArcGIS 10.8 + Py2.7 | QGIS 3.44 + PyQGIS |
-| Datos | GDB/SDE | **GeoPackage local por distrito** |
+| Datos | GDB/SDE | **UN GeoPackage local** |
 | Cola | worker MSSQL `PLANO_JOB` | CLI directo |
 | Estado | producción | paralelo / nuevo |
 

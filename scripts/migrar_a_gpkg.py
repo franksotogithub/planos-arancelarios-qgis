@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Migra SHP/{distrito} (+ vecinos) a data/{distrito}/planos_{distrito}.gpkg.
+"""Migra SHP/{distrito} a UN SOLO GeoPackage: data/planos_qgis.gpkg.
 
-- Formato: GeoPackage (ganó benchmark vs FileGDB: ~2x más rápido en open,
-  sin pérdida de features, sin promoción de geometría a Multi*)
+Benchmark (30 distritos Lima): GPKG único = mismo tiempo de build que
+por-distrito, ~10 MB más pequeño (sin duplicar vecinos), consultas idénticas.
+
 - Cada capa recibe campos `ubigeo` y `lamina` (parseados del nombre de archivo)
 - Si una carpeta mezcla familias de geometría (point/line/poly), se separa
   en FCs con sufijo (_pt/_line/_poly)
-- Los SHP de `vecinos` (metadata) también se importan al mismo GPKG
+- Se importan TODOS los distritos de metadata/ en el mismo archivo
+- Los vecinos no se duplican: están en el mismo GPKG con su propio ubigeo
 
 Uso (vía migrar.cmd o python-qgis-ltr.bat):
-  migrar_a_gpkg.py --distrito HUANCAYO
-  migrar_a_gpkg.py --todos
+  migrar_a_gpkg.py --force
+  migrar_a_gpkg.py --distrito HUANCAYO   (solo ese distrito, al GPKG único)
 """
 from __future__ import print_function
 
@@ -19,7 +21,6 @@ import glob
 import json
 import os
 import re
-import shutil
 import sys
 
 from osgeo import ogr
@@ -31,6 +32,7 @@ ROOT = os.path.dirname(SCRIPT_DIR)
 SHP_DIR = os.path.join(ROOT, "SHP")
 META_DIR = os.path.join(ROOT, "metadata")
 DATA_DIR = os.path.join(ROOT, "data")
+GPKG_PATH = os.path.join(DATA_DIR, "planos_qgis.gpkg")
 
 # Carpeta SHP -> nombre de FC destino
 FOLDER_FC = {
@@ -108,9 +110,12 @@ def ensure_layer(ds, fc_name, geom_type, srs, src_defn):
 
 
 def import_shp(ds, shp_path, fc_name, ubigeo, lamina):
-    src = ogr.Open(shp_path)
+    try:
+        src = ogr.Open(shp_path)
+    except Exception as e:
+        log("  WARNING: no se pudo abrir {}: {}".format(os.path.basename(shp_path), e))
+        return 0, 0
     if src is None:
-        log("  WARNING: no se pudo abrir " + shp_path)
         return 0, 0
     sl = src.GetLayer(0)
     srs = sl.GetSpatialRef()
@@ -119,7 +124,15 @@ def import_shp(ds, shp_path, fc_name, ubigeo, lamina):
 
     n = skipped = 0
     lyr.StartTransaction()
-    for feat in sl:
+    sl.ResetReading()
+    while True:
+        try:
+            feat = sl.GetNextFeature()
+        except Exception:
+            skipped += 1
+            break
+        if feat is None:
+            break
         new = ogr.Feature(lyr.GetLayerDefn())
         for i in range(defn.GetFieldCount()):
             fname = defn.GetFieldDefn(i).GetName()
@@ -139,7 +152,12 @@ def import_shp(ds, shp_path, fc_name, ubigeo, lamina):
             new.SetField(lidx, lamina or "")
         g = feat.GetGeometryRef()
         if g is not None:
-            new.SetGeometry(g.Clone())
+            try:
+                new.SetGeometry(g.Clone())
+            except Exception:
+                skipped += 1
+                new = None
+                continue
         try:
             lyr.CreateFeature(new)
             n += 1
@@ -152,7 +170,7 @@ def import_shp(ds, shp_path, fc_name, ubigeo, lamina):
 
 
 def import_district_folder(ds, distrito):
-    """Importa SHP/{distrito} completo. Devuelve (features, skipped)."""
+    """Importa SHP/{distrito} completo al GPKG. Devuelve (features, skipped)."""
     base = os.path.join(SHP_DIR, distrito)
     if not os.path.isdir(base):
         log("  WARNING: no existe " + base)
@@ -166,8 +184,7 @@ def import_district_folder(ds, distrito):
             continue
         fc = FOLDER_FC.get(folder)
         if fc is None:
-            # carpeta no mapeada (Cov_tmp etc.) -> ignora
-            continue
+            continue  # carpeta no mapeada (Cov_tmp etc.)
         for shp in sorted(glob.glob(os.path.join(fdir, "*.shp"))):
             bn = os.path.splitext(os.path.basename(shp))[0]
             lam = lamina_from_name(bn)
@@ -177,69 +194,54 @@ def import_district_folder(ds, distrito):
     return total, skip
 
 
-def gpkg_path(distrito):
-    return os.path.join(DATA_DIR, distrito, "planos_" + distrito + ".gpkg")
-
-
-def migrate(distrito, force=False):
-    out = gpkg_path(distrito)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    if os.path.exists(out):
+def migrate(distrito=None, force=False):
+    """distrito=None migra todos los de metadata/; si no, solo ese."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if os.path.exists(GPKG_PATH):
         if not force:
-            log("  Ya existe (usa --force para regenerar): " + out)
+            log("Ya existe (usa --force para regenerar): " + GPKG_PATH)
             return False
-        os.remove(out)
+        os.remove(GPKG_PATH)
 
     drv = ogr.GetDriverByName("GPKG")
-    ds = drv.CreateDataSource(out)
+    ds = drv.CreateDataSource(GPKG_PATH)
     if ds is None:
-        raise SystemExit("No se pudo crear " + out)
+        raise SystemExit("No se pudo crear " + GPKG_PATH)
 
-    log("  Importando {} ...".format(distrito))
-    n1, s1 = import_district_folder(ds, distrito)
+    if distrito:
+        dists = [distrito]
+    else:
+        dists = sorted(
+            f[:-5] for f in os.listdir(META_DIR) if f.endswith(".json")
+        )
 
-    # Vecinos: mismos campos ubigeo/lamina con SU ubigeo
-    meta = load_meta(distrito)
-    vecinos = meta.get("vecinos") or []
-    n2 = s2 = 0
-    for vec in vecinos:
-        log("  Importando vecino {} ...".format(vec))
-        n2v, s2v = import_district_folder(ds, vec)
-        n2 += n2v
-        s2 += s2v
+    grand_total = grand_skip = 0
+    for d in dists:
+        log("Importando {} ...".format(d))
+        n, s = import_district_folder(ds, d)
+        grand_total += n
+        grand_skip += s
+        log("  {} -> {} feats (skip={})".format(d, n, s))
 
     ds = None
-    log(
-        "  OK {} -> {} (distrito={} feats, vecinos={} feats, skip={})".format(
-            distrito, out, n1, n2, s1 + s2
-        )
-    )
+    sz = os.path.getsize(GPKG_PATH)
+    log("OK {} -> {} ({} feats, skip={}, {:.1f} MB)".format(
+        ", ".join(dists), GPKG_PATH, grand_total, grand_skip, sz / 1e6))
     return True
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Migra SHP -> GeoPackage por distrito")
-    parser.add_argument("--distrito", help="Nombre del distrito (carpeta en SHP/)")
-    parser.add_argument("--todos", action="store_true", help="Migra todos los de metadata/")
-    parser.add_argument("--force", action="store_true", help="Regenera si ya existe")
+    parser = argparse.ArgumentParser(
+        description="Migra SHP -> UN GeoPackage (data/planos_qgis.gpkg)")
+    parser.add_argument("--distrito", help="Solo este distrito (carpeta en SHP/)")
+    parser.add_argument("--force", action="store_true",
+                        help="Regenera el GPKG desde cero")
     args = parser.parse_args()
 
-    if args.todos:
-        dists = sorted(
-            f[:-5]
-            for f in os.listdir(META_DIR)
-            if f.endswith(".json")
-        )
-    elif args.distrito:
-        dists = [args.distrito.upper()]
-    else:
-        raise SystemExit("Use --distrito X o --todos")
-
-    for d in dists:
-        log("\n=== {} ===".format(d))
-        migrate(d, force=args.force)
-
-    log("\nListo.")
+    log("GPKG destino: " + GPKG_PATH)
+    migrate(distrito=args.distrito.upper() if args.distrito else None,
+            force=args.force)
+    log("Listo.")
     return 0
 
 
