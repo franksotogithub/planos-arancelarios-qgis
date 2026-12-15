@@ -1,7 +1,7 @@
 # AGENTS.md — Planos Arancelarios QGIS
 
 Proyecto **paralelo** a `planos-arancelarios` (ArcPy): exporta planos arancelarios a PDF
-usando **QGIS/PyQGIS** sobre **UN GeoPackage único** (no SHP en runtime, no ArcPy).
+usando **QGIS/PyQGIS** sobre **GPKG por distrito** (no SHP en runtime, no ArcPy).
 No toca el worker ArcPy ni la cola `PLANO_JOB`.
 
 ## Estructura
@@ -10,7 +10,8 @@ No toca el worker ArcPy ni la cola `PLANO_JOB`.
 planos-arancelarios-qgis/
 ├── QGS/                    Proyectos QGIS por distrito (CRS + config; capas SHP ocultas)
 ├── data/
-│   └── planos_qgis.gpkg    ← BASE ÚNICA: todos los distritos, campos ubigeo+lamina
+│   ├── planos_qgis.gpkg    GPKG único (para SDE download / referencia)
+│   └── por_distrito/       ← BASE POR DISTRITO: {DIST}.gpkg (default export)
 ├── SHP/                    Shapefiles origen (backup / re-migración; NO se leen en export)
 │   └── {DISTRITO}/         Area_cuadrante, Manzanas, Coord_xy, ...
 ├── shapes-plans-arancelarios/  Catálogo completo copiado de planos-arancelarios (2.8 GB)
@@ -25,24 +26,32 @@ planos-arancelarios-qgis/
 │   └── INCONO_VALORES.jpg  Icono centro (419x414) — placeholder = EscudoPeru
 ├── scripts/
 │   ├── migrar_a_gpkg.py       SHP → GPKG único (una vez / al actualizar SHP)
+│   ├── build_per_district.py  SHP → GPKGs por-distrito
 │   ├── migrar.cmd             Wrapper migración
-│   ├── exportar_laminas_qgis.py  Script PyQGIS (headless) — lee GPKG único
-│   └── exportar.cmd           Wrapper → python-qgis-ltr.bat
+│   ├── exportar_laminas_qgis.py  Script PyQGIS (headless) — lee GPKG por-distrito
+│   ├── benchmark_export.py    Benchmark único vs por-distrito
+│   ├── exportar.cmd           Wrapper → python-qgis-ltr.bat
+│   └── test.cmd               Wrapper pytest (--full = re-export)
+├── tests/                  pytest: validación de PDFs + integración (re-export)
 ├── salida/                 PDFs generados ({DISTRITO}_{LAMINA}.pdf)
 └── _backup_original/       QGS + FORMATOS previos a la reescritura de paths
 ```
 
-## Por qué UN GeoPackage (benchmark 30 distritos Lima)
+## Benchmark: GPKG por-distrito vs único (62 distritos, 34 con datos)
 
-| Métrica | GPKG por distrito | GPKG único |
+| Métrica | GPKG único | GPKG por-distrito |
 |---|---|---|
-| Build (30 dist) | 97.6 s | 99.4 s (empate) |
-| Tamaño | 223 MB (30 files) | **214 MB** (sin duplicar vecinos) |
-| Consultas export | ~1–27 ms | idénticas (diferencia ruido) |
+| Tamaño | 207 MB (1 file) | 218.7 MB (62 files) |
+| Build | ~99s | ~89s |
+| **Export PDF (34 láminas)** | 318.9s (9.38s/prom) | **274.5s (8.07s/prom)** |
+| Velocidad | — | **13.9% más rápido** |
 
-Ganador: **único** — sin duplicar vecinos, un solo archivo para SDE download,
-mismo rendimiento de export. Los vecinos se resuelven con subset
-`ubigeo IN (distrito, vecinos...)` desde `metadata[].vecinos`.
+**Ganador: por-distrito** — cada export abre solo su archivo pequeño (~0.1-197 MB)
+sin subset query costoso sobre archivo grande. El GPKG único se mantiene para
+SDE download (un solo archivo).
+
+**Default:** `GPKG_MODE = "por_distrito"` en `exportar_laminas_qgis.py`.
+Override: `--gpkg-mode single` para usar el GPKG único.
 
 ## Requisitos
 
@@ -54,16 +63,23 @@ mismo rendimiento de export. Los vecinos se resuelven con subset
 ## Comandos
 
 ```bat
-:: 1) Migrar SHP → GPKG único (si se actualizan los shapes)
+:: 1) Migrar SHP → GPKG (por-distrito para export, único para SDE)
 scripts\migrar.cmd --force
-scripts\migrar.cmd --distrito HUANCAYO   (añade solo ese distrito al GPKG)
+scripts\build_per_district.py                        (todos, salta existentes)
+scripts\build_per_district.py --distrito HUANCAYO,LAGUNAS,PUCYURA --force  (reconstruye)
+scripts\migrar.cmd --distrito HUANCAYO   (añade solo ese distrito al GPKG único)
 
 :: 2) Láminas disponibles
 scripts\exportar.cmd --distrito HUANCAYO --listar
 
-:: 3) Exportar
+:: 3) Exportar (default: por-distrito)
 scripts\exportar.cmd --distrito HUANCAYO --lamina A1
 scripts\exportar.cmd --distrito HUANCAYO --todas
+scripts\exportar.cmd --distrito HUANCAYO --lamina A1 --gpkg-mode single  (usar GPKG único)
+
+:: 4) Tests (pytest, python del sistema; HUANCAYO/LAGUNAS/PUCYURA = 9 láminas)
+scripts\test.cmd            :: valida los PDFs existentes en salida\ (rápido)
+scripts\test.cmd --full     :: además re-exporta las 9 láminas (~35 s)
 ```
 
 Salida: `salida/{DISTRITO}_{LAMINA}.pdf` (300 DPI).
@@ -71,7 +87,24 @@ Salida: `salida/{DISTRITO}_{LAMINA}.pdf` (300 DPI).
 **NO ejecutar dos exports en paralelo** sobre la misma carpeta `salida/`
 (se pisan los PDFs y quedan en 0 bytes).
 
-## Flujo de migración (migrar_a_gpkg.py)
+**Gotcha WAL/nolock (CRÍTICO):** los GPKG por-distrito deben abrirse con
+`journal_mode=WAL`. Si quedan en `DELETE`, GDAL los abre en modo `nolock`
+(sin locks) y el **labeling del mapa falla silenciosamente** → PDF sin
+números de cuadrante ni labels (solo sale el layout). Además cada export
+invierte el modo, así que el bug *alternaba*. `load_gpkg_layers()` fija
+`PRAGMA journal_mode=WAL` al inicio; **no quitar**. El pin OGR
+(`_GPKG_PIN`) mantiene vivo el ciclo `-wal/-shm` para que los providers de
+QGIS no fallen con `unable to open database file`.
+
+## Flujo de migración
+
+### GPKG por-distrito (para export) — build_per_district.py
+
+1. Crea `data/por_distrito/{DIST}.gpkg` para cada distrito en `metadata/`
+2. Cada archivo contiene solo las capas de ese distrito
+3. Mismos campos `ubigeo` y `lamina` que el GPKG único
+
+### GPKG único (para SDE download) — migrar_a_gpkg.py
 
 1. Crea/regenera `data/planos_qgis.gpkg` con TODOS los distritos de `metadata/`
 2. Importa los SHP de `SHP/{DIST}/` → FC con nombre de carpeta
@@ -80,8 +113,6 @@ Salida: `salida/{DISTRITO}_{LAMINA}.pdf` (300 DPI).
    `c120_a1`→`A1`; capas distrito sin sufijo → vacío)
 4. Si una carpeta mezcla familias de geometría (point/line/poly) → FC separados
    con sufijo (`_pt`/`_line`/`_poly`)
-5. **No duplica vecinos**: todos los distritos están en el mismo archivo con su
-   propio `ubigeo`; el export filtra por subset
 
 ## Flujo de export (exportar_laminas_qgis.py)
 
@@ -104,6 +135,9 @@ Salida: `salida/{DISTRITO}_{LAMINA}.pdf` (300 DPI).
    centro = lámina actual)
 9. Mapa principal: `setExtent(bbox)` + `setKeepLayerSet(False)`
 10. `QgsLayoutExporter.exportToPdf` 300 DPI
+
+**Modo GPKG:** default `por_distrito` (lee `data/por_distrito/{DIST}.gpkg`).
+Override: `--gpkg-mode single` (lee `data/planos_qgis.gpkg`).
 
 ## Template maestro (PLANO_ARANCELARIO.qpt)
 
@@ -140,8 +174,8 @@ los previos a la reescritura de paths.
 - `ubigeo`: 6 dígitos INEI (derivado del filename: `m1201010`→`120101`)
 - `vecinos`: distritos visibles como alrededores en el export
   (LAGUNAS: `["MANCORA"]`; PUCYURA: `["MANCORA","COCACHACRA"]`; HUANCAYO: `[]`)
-- En GPKG único **no se duplican**: los vecinos ya están en el archivo con su
-  propio ubigeo; solo se filtran con `ubigeo IN (...)`
+- En GPKG por-distrito: los vecinos se resuelven con subset
+  `ubigeo IN (dist, vecinos)` (los vecinos deben tener su propio GPKG)
 
 ## Láminas por distrito (actual)
 
@@ -162,7 +196,8 @@ la capa queda oculta en el export (ya viene oculta en el QGS).
 al GPKG único vía `planos-arancelarios/scripts/sde_bulk.py` (pyodbc, sin ArcPy).
 **Estado actual:** `10.5.112.232:1433` inalcanzable desde esta máquina
 (ping OK, TCP timeout — sin ruta/VPN al GIS). Reintentar cuando haya red.
-Con GPKG único la descarga es más simple: un solo archivo, filtro `ubigeo`.
+Para SDE download usar GPKG único (`data/planos_qgis.gpkg`); para export
+usar por-distrito (`data/por_distrito/`).
 
 ## Paths de imágenes (CRÍTICO)
 

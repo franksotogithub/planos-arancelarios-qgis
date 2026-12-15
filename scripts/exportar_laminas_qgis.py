@@ -34,6 +34,17 @@ META_DIR = os.path.join(ROOT, "metadata")
 DATA_DIR = os.path.join(ROOT, "data")
 OUT_DIR = os.path.join(ROOT, "salida")
 GPKG_PATH = os.path.join(DATA_DIR, "planos_qgis.gpkg")
+GPKG_POR_DISTRITO_DIR = os.path.join(DATA_DIR, "por_distrito")
+
+# Modo GPKG: "single" (único) o "por_distrito" (un GPKG por distrito)
+# Benchmark 62 distritos: por-distrito es 13.9% más rápido en export PDF
+GPKG_MODE = "por_distrito"
+
+# Pin OGR al GPKG (los GPKGs están en journal_mode=WAL; sin un handle abierto
+# que mantenga vivo el ciclo -wal/-shm, los providers de QGIS fallan con
+# "unable to open database file" al crear varias capas sobre el mismo archivo)
+_GPKG_PIN = None
+_GPKG_PIN_PATH = ""
 
 # Evitar FutureWarning de GDAL 3.x sobre UseExceptions
 try:
@@ -82,7 +93,9 @@ def log(msg):
 # ---------------------------------------------------------------------------
 
 def gpkg_path(distrito=None):
-    """Ruta al GPKG único. distrito se ignora (mantenido por compatibilidad)."""
+    """Ruta al GPKG. Si GPKG_MODE=por_distrito, retorna data/por_distrito/{distrito}.gpkg."""
+    if GPKG_MODE == "por_distrito" and distrito:
+        return os.path.join(GPKG_POR_DISTRITO_DIR, "{}.gpkg".format(distrito))
     return GPKG_PATH
 
 
@@ -213,28 +226,6 @@ def hide_non_gpkg_layers(project):
         log("Capas ocultas (SHP/otros): {}".format(", ".join(sorted(hidden))))
 
 
-def _build_style_map(project):
-    """Mapea FC del GPKG -> QDomDocument de estilo copiado del SHP del QGS."""
-    from qgis.PyQt.QtXml import QDomDocument
-
-    style_map = {}
-    layers = list(project.mapLayers().values())
-    for fc, pred in FC_STYLE_PRED.items():
-        for lyr in layers:
-            name = lyr.name() or ""
-            if ".gpkg" in (layer_src(lyr) or ""):
-                continue
-            try:
-                if pred(name):
-                    doc = QDomDocument()
-                    lyr.exportNamedStyle(doc)
-                    style_map[fc] = doc
-                    break
-            except Exception:
-                continue
-    return style_map
-
-
 def layer_src(lyr):
     try:
         return lyr.source() or ""
@@ -242,18 +233,93 @@ def layer_src(lyr):
         return ""
 
 
-def load_gpkg_layers(project, distrito, lamina):
-    """Carga/actualiza capas del GPKG único con subset por lámina + vecinos.
+def _fc_geom_types(gpkg):
+    """{fc: qgs geometry type} (0=punto, 1=línea, 2=polígono) desde el GPKG."""
+    from osgeo import ogr
+    ds = ogr.Open(gpkg)
+    out = {}
+    for i in range(ds.GetLayerCount()):
+        lyr = ds.GetLayer(i)
+        t = ogr.GT_Flatten(lyr.GetGeomType())
+        if t == ogr.wkbPoint:
+            out[lyr.GetName()] = 0
+        elif t == ogr.wkbLineString:
+            out[lyr.GetName()] = 1
+        elif t == ogr.wkbPolygon:
+            out[lyr.GetName()] = 2
+        else:
+            out[lyr.GetName()] = None
+    ds = None
+    return out
 
-    Reglas de subset (GPKG único con todos los distritos):
-      - capas con campo lamina: (ubigeo=dist AND lamina=lam) OR ubigeo IN (vecinos)
-        (propia filtrada por lámina; vecinos visibles = alrededores)
-      - capas sin lamina (manzanas, etc.): ubigeo=dist OR ubigeo IN (vecinos)
+
+def _apply_neutral_style(vl):
+    """Estilo neutro fijo para FCs sin capa equivalente en el QGS.
+
+    Evita el símbolo por defecto de QGIS (color arbitrario que cambia entre
+    corridas; en una corrida salió morado en capa_zonifica_poly).
+    """
+    from qgis.core import (
+        QgsMarkerSymbol,
+        QgsLineSymbol,
+        QgsFillSymbol,
+        QgsSingleSymbolRenderer,
+    )
+    gt = vl.geometryType()
+    if gt == 0:
+        sym = QgsMarkerSymbol.createSimple(
+            {"name": "circle", "color": "170,170,170,220", "size": "1.4",
+             "size_unit": "MM"})
+    elif gt == 1:
+        sym = QgsLineSymbol.createSimple(
+            {"color": "150,150,150,200", "width": "0.26", "width_unit": "MM"})
+    else:
+        # polígono: relleno transparente + contorno claro (no tapa nada)
+        sym = QgsFillSymbol.createSimple(
+            {"color": "255,255,255,0", "outline_color": "190,190,190,255",
+             "outline_width": "0.1", "outline_width_unit": "MM"})
+    vl.setRenderer(QgsSingleSymbolRenderer(sym))
+
+
+def _qgs_layer_for_fc(project, fc, pred, geom, used_ids):
+    """Capa del QGS (SHP, aún sin reapuntar) cuyo predicado matchea la FC
+    y cuyo tipo de geometría coincide. None si no hay."""
+    if pred is None or geom is None:
+        return None
+    for lyr in project.mapLayers().values():
+        if lyr.id() in used_ids:
+            continue
+        src = layer_src(lyr)
+        if ".gpkg" in src:
+            continue
+        try:
+            if lyr.geometryType() != geom:
+                continue
+            if pred(lyr.name() or ""):
+                return lyr
+        except Exception:
+            continue
+    return None
+
+
+def load_gpkg_layers(project, distrito, lamina):
+    """Carga capas del GPKG por-distrito re-apuntando las capas del QGS.
+
+    Estrategia (respeta estilos y labels del QGS):
+      1. Si ya existe una capa apuntando a la FC -> solo actualizar subset.
+      2. Si existe capa del QGS cuyo predicado (FC_STYLE_PRED) matchea la FC
+         y su geometría coincide -> capa nueva GPKG con renderer y labeling
+         CLONADOS de la capa del QGS (clone()).
+      3. Si no hay equivalente -> capa nueva con estilo neutro fijo.
+
+    Subsets:
+      - con campo lamina: (ubigeo=dist AND lamina=lam) OR ubigeo IN (vecinos)
+      - sin lamina: ubigeo IN (dist, vecinos)
     """
     from qgis.core import QgsVectorLayer
     from osgeo import gdal
 
-    gpkg = gpkg_path()
+    gpkg = gpkg_path(distrito)
     if not os.path.exists(gpkg):
         raise SystemExit("GPKG no encontrado: {} (ejecute migrar.cmd)".format(gpkg))
     meta = load_metadata(distrito)
@@ -266,38 +332,92 @@ def load_gpkg_layers(project, distrito, lamina):
     visibles = [ubigeo] + vecinos
     in_list = ", ".join("'{}'".format(v) for v in visibles)
 
-    style_map = _build_style_map(project)
-    existing = {l.name(): l for l in project.mapLayers().values()}
-
-    # Descubrir FCs del GPKG
+    # Descubrir FCs del GPKG + geometrías
     from osgeo import ogr
+
+    # Forzar journal_mode=WAL antes de abrir nada.
+    # Con journal_mode=DELETE, GDAL abre el GPKG en "nolock" (sin locks) y el
+    # labeling falla silenciosamente -> PDF sin números de cuadrante/labels
+    # del mapa. Con WAL los opens nolock fallan y GDAL usa la ruta con locks
+    # -> labels correctos. (Cada export alterna el modo; este fix lo fija.)
+    try:
+        import sqlite3
+        con = sqlite3.connect(gpkg, timeout=10)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.close()
+    except Exception as e:
+        log("  WARNING: no se pudo fijar journal_mode=WAL: {}".format(e))
+
+    # Pin del GPKG: mantiene abierto un dataset OGR para que el WAL no rompa
+    # las conexiones de los providers de las capas creadas a continuación.
+    global _GPKG_PIN, _GPKG_PIN_PATH
+    if _GPKG_PIN is None or _GPKG_PIN_PATH != gpkg:
+        _GPKG_PIN = None
+        _GPKG_PIN = ogr.Open(gpkg)
+        _GPKG_PIN_PATH = gpkg
+
     ds = ogr.Open(gpkg)
     fc_names = [ds.GetLayer(i).GetName() for i in range(ds.GetLayerCount())]
     ds = None
+    fc_geoms = _fc_geom_types(gpkg)
+
+    root = project.layerTreeRoot()
+    used_ids = set()
+    shown, repointed, neutral = [], [], []
 
     # Silenciar ruido SQLite de GDAL al combinar subset+leyenda (no fatal)
     gdal.PushErrorHandler("CPLQuietErrorHandler")
-    shown = []
     try:
         for fc in fc_names:
-            if fc in existing and ".gpkg" in layer_src(existing[fc]):
-                vl = existing[fc]
-            else:
-                uri = "{}|layername={}".format(gpkg, fc)
+            uri = "{}|layername={}".format(gpkg, fc)
+            vl = None
+
+            # 1) ¿alguna capa ya apunta a esta FC?
+            for lyr in project.mapLayers().values():
+                if "|layername={}".format(fc) in layer_src(lyr):
+                    vl = lyr
+                    break
+
+            # 2) capa nueva GPKG con renderer/labeling CLONADOS del QGS.
+            #    (setDataSource conserva el renderer pero deja los providers
+            #    de label con índices de campo obsoletos -> no dibuja labels;
+            #    importNamedStyle no aplica el símbolo. El clone funciona.)
+            if vl is None:
+                cand = _qgs_layer_for_fc(
+                    project, fc, FC_STYLE_PRED.get(fc),
+                    fc_geoms.get(fc), used_ids)
+                if cand is not None:
+                    nl = QgsVectorLayer(uri, fc, "ogr")
+                    if nl.isValid():
+                        try:
+                            nl.setRenderer(cand.renderer().clone())
+                        except Exception:
+                            _apply_neutral_style(nl)
+                        lbl = cand.labeling()
+                        if lbl is not None:
+                            try:
+                                nl.setLabeling(lbl.clone())
+                                nl.setLabelsEnabled(cand.labelsEnabled())
+                            except Exception:
+                                pass
+                        project.addMapLayer(nl, True)
+                        vl = nl
+                        repointed.append("{}<-{}".format(fc, cand.name()))
+                        used_ids.add(cand.id())
+
+            # 3) capa nueva con estilo neutro
+            if vl is None:
                 vl = QgsVectorLayer(uri, fc, "ogr")
                 if not vl.isValid():
                     log("  WARNING: capa inválida en GPKG: {}".format(fc))
                     continue
-                # estilo desde SHP equivalente
-                if fc in style_map:
-                    try:
-                        vl.importNamedStyle(style_map[fc])
-                    except Exception:
-                        pass
+                _apply_neutral_style(vl)
                 project.addMapLayer(vl, True)
-                existing[fc] = vl
+                neutral.append(fc)
 
-            # subset
+            used_ids.add(vl.id())
+
+            # subset por lámina/ubigeo
             has_lamina = vl.fields().indexOf("lamina") >= 0
             if has_lamina:
                 subset = "(ubigeo = '{u}' AND lamina = '{l}') OR ubigeo IN ({vis})".format(
@@ -310,7 +430,7 @@ def load_gpkg_layers(project, distrito, lamina):
             except Exception:
                 pass
 
-            node = project.layerTreeRoot().findLayer(vl)
+            node = root.findLayer(vl)
             if node:
                 node.setItemVisibilityChecked(True)
             shown.append(fc)
@@ -318,6 +438,12 @@ def load_gpkg_layers(project, distrito, lamina):
         gdal.PopErrorHandler()
 
     log("Capas GPKG visibles ({}): {}".format(len(shown), ", ".join(sorted(shown))))
+    if repointed:
+        log("Estilos QGS clonados ({}): {}".format(
+            len(repointed), ", ".join(sorted(repointed))))
+    if neutral:
+        log("Capas con estilo neutro ({}): {}".format(
+            len(neutral), ", ".join(sorted(neutral))))
     if vecinos:
         log("Vecinos visibles: {}".format(", ".join(vecinos)))
     return shown
@@ -515,6 +641,40 @@ def export_pdf(layout, distrito, lamina):
 # Pipeline por lámina
 # ---------------------------------------------------------------------------
 
+def _diag_labels(project, extent):
+    """DIAG_LABELS=1: tras exportar, renderiza el mapa y cuenta píxeles
+    amarillos (números de cuadrante) + estado de labeling por capa."""
+    try:
+        from qgis.core import QgsMapSettings, QgsMapRendererParallelJob
+        from qgis.PyQt.QtCore import QSize
+        from PIL import Image
+    except Exception as e:
+        log("DIAG: imports fallaron: {}".format(e))
+        return
+    layers = [l for l in project.mapLayers().values()
+              if ".gpkg" in layer_src(l)]
+    for l in layers:
+        lbl = l.labeling()
+        if lbl is not None:
+            log("DIAG layer {:18s} labeling={:32s} enabled={}".format(
+                l.name(), type(lbl).__name__, l.labelsEnabled()))
+    ms = QgsMapSettings()
+    ms.setOutputSize(QSize(1200, 1000))
+    ms.setExtent(extent)
+    ms.setDestinationCrs(project.crs())
+    ms.setLayers(layers)
+    job = QgsMapRendererParallelJob(ms)
+    job.start()
+    job.waitForFinished()
+    import tempfile
+    png = os.path.join(tempfile.gettempdir(), "diag_labels_map.png")
+    job.renderedImage().save(png)
+    img = Image.open(png).convert("RGB")
+    amarillo = sum(1 for r, g, b in img.getdata()
+                   if r > 210 and g > 200 and 90 < b < 180)
+    log("DIAG map amarillo={}".format(amarillo))
+
+
 def exportar_lamina(project, distrito, meta, lamina):
     lam_display = display_lamina(lamina)
     log("\n=== {} lámina {} ({}) ===".format(distrito, lamina, lam_display))
@@ -530,7 +690,10 @@ def exportar_lamina(project, distrito, meta, lamina):
     apply_grid(layout, lam_display, grid)
 
     set_map_extent(layout, extent)
-    return export_pdf(layout, distrito, lamina)
+    out = export_pdf(layout, distrito, lamina)
+    if os.environ.get("DIAG_LABELS"):
+        _diag_labels(project, extent)
+    return out
 
 
 def main():
@@ -544,7 +707,13 @@ def main():
                         help="Exporta todas las láminas del distrito")
     parser.add_argument("--listar", action="store_true",
                         help="Lista láminas disponibles y sale")
+    parser.add_argument("--gpkg-mode", choices=["single", "por_distrito"],
+                        default="por_distrito",
+                        help="Modo GPKG: por_distrito (default, más rápido) o single (único)")
     args = parser.parse_args()
+
+    global GPKG_MODE
+    GPKG_MODE = args.gpkg_mode
 
     distrito = args.distrito.upper()
     gpkg = gpkg_path(distrito)
@@ -587,6 +756,9 @@ def main():
         log("\nListo: {}/{} PDFs".format(ok, len(results)))
         return 0 if ok == len(results) else 1
     finally:
+        global _GPKG_PIN, _GPKG_PIN_PATH
+        _GPKG_PIN = None
+        _GPKG_PIN_PATH = ""
         from qgis.core import QgsApplication
         QgsApplication.exitQgis()
 
