@@ -313,7 +313,12 @@ def load_gpkg_layers(project, distrito, lamina):
       3. Si no hay equivalente -> capa nueva con estilo neutro fijo.
 
     Subsets:
-      - con campo lamina: (ubigeo=dist AND lamina=lam) OR ubigeo IN (vecinos)
+      - con campo lamina: (ubigeo=dist AND (lamina=lam OR lamina='' OR lamina IS NULL))
+        [OR ubigeo IN (vecinos)]
+        El distrito propio NUNCA entra en el IN: anularia el filtro de lamina
+        y se dibujarian lineas de otras laminas dentro del extent.
+        Las features con lamina='' son distritales (manzanas, capa_*, ...) y
+        deben mostrarse completas.
       - sin lamina: ubigeo IN (dist, vecinos)
     """
     from qgis.core import QgsVectorLayer
@@ -418,11 +423,15 @@ def load_gpkg_layers(project, distrito, lamina):
             used_ids.add(vl.id())
 
             # subset por lámina/ubigeo
+            #   OJO: el distrito propio NO va en el IN (bug: anulaba el filtro
+            #   de lamina y entraban lineas de otras laminas en el extent).
             has_lamina = vl.fields().indexOf("lamina") >= 0
             if has_lamina:
-                subset = "(ubigeo = '{u}' AND lamina = '{l}') OR ubigeo IN ({vis})".format(
-                    u=ubigeo, l=lam, vis=in_list
-                )
+                subset = ("(ubigeo = '{u}' AND (lamina = '{l}' OR lamina = '' "
+                          "OR lamina IS NULL))").format(u=ubigeo, l=lam)
+                if vecinos:
+                    subset += " OR ubigeo IN ({vec})".format(
+                        vec=", ".join("'{}'".format(v) for v in vecinos))
             else:
                 subset = "ubigeo IN ({vis})".format(vis=in_list)
             try:
