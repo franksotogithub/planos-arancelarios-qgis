@@ -184,6 +184,20 @@ los previos a la reescritura de paths.
 - En GPKG por-distrito: los vecinos se resuelven con subset
   `ubigeo IN (dist, vecinos)` (los vecinos deben tener su propio GPKG)
 
+### ⚠ PENDIENTE: `vecinos` no funciona (nombres ≠ ubigeos)
+
+- En `metadata/*.json` los vecinos son **nombres** (`"MANCORA"`), pero el
+  subset los compara contra el campo `ubigeo` (`'200706'`) → **nunca matchean**.
+- Además, en modo `por_distrito` los datos del vecino **no están en el GPKG**
+  (`LAGUNAS.gpkg` solo contiene `140107`): aunque se arregle el ubigeo, el
+  alrededor no se dibuja hasta cargar también el GPKG del vecino (o usar
+  `--gpkg-mode single`, donde sí están todos los distritos — pero ahí sigue
+  fallando el nombre vs ubigeo).
+- Afecta: LAGUNAS (`["MANCORA"]`), PUCYURA (`["MANCORA","COCACHACRA"]`).
+  HUANCAYO no tiene vecinos → sus PDFs no se ven afectados.
+- Fix futuro: resolver nombre→ubigeo vía `metadata/{VECINO}.json`
+  (`MANCORA.json` → `200706`) y abrir/cargar también los GPKGs de los vecinos.
+
 ## Láminas por distrito (actual)
 
 | Distrito | Láminas | CRS |
