@@ -222,6 +222,11 @@ etiqueta de **NOMBRE de vía** (`TIPO || ' ' || NOMBRE`).
     distintos → `3,3`; sin eje → `3`; valor 0/NULL → `NULL`.
   - `MARCA_V` (nombre): `TIPO+NOMBRE` iguales (NOMBRE ≠ vacío/"S/N") →
     `A=1, B=2`; distintos → `3,3`; sin eje → `3`; sin nombre → `NULL`.
+  - **Sub-regla anti-superposición**: si `MARCA_V=1` y `MARCA=1`, el nombre
+    (offset `LabelDistance` +0.5 mm) se pisa con el valor (−1 mm) → el
+    frente pasa a **`MARCA_V=3`** (nombre al otro lado, −3.4 mm). Solo
+    afecta la combinación1+1 (RICARDO PALMA:15 frentes); `MV=1` con
+    `MARCA=3` queda (anclas a3.1 mm) y sin valor tampoco cambia.
 - Los ejes de la GDB (`eje_vial`) pueden venir **fragmentados** (p. ej.
   RICARDO PALMA: 15 453 piezas) → se disuelven con `unaryUnion` antes de
   emparejar; si no, los rangos son degenerados y salen **0 pares**.

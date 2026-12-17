@@ -414,11 +414,26 @@ def emparejar(frentes, lineas):
         if nombre_valido(frentes[i]) is None:
             pred_mv[i] = None
 
+    # Colision nombre vs valor (reglas del QGS, LabelDistance data-defined):
+    #   MARCA=1   -> valor  a -1.0 mm      MARCA_V=1  -> nombre a +0.5 mm
+    #   MARCA=3   -> valor  a -2.6 mm      MARCA_V=3  -> nombre a -3.4 mm
+    # Con MARCA_V=1 las anclas quedan a1.5 mm (< ~2 mm que ocupan juntas
+    # las fuentes de8pt del valor y3.5pt del nombre) -> el nombre se
+    # superpone al label de valor. Solucion: mover el nombre a MV=3
+    # (otro lado del frente, -3.4 mm). MV=1 con MARCA=3 no choca
+    # (anclas a3.1 mm) y se conserva; sin valor (MARCA NULL) tampoco.
+    flips = 0
+    for i in range(len(frentes)):
+        if pred_mv.get(i) == 1 and pred_m.get(i) == 1:
+            pred_mv[i] = 3
+            flips += 1
+
     stats = {
         "pares": pares,
         "con_eje": len(con_eje),
         "sin_eje": sin_eje,
         "lineas": len(lineas),
+        "mv1_a_3": flips,
     }
     return pred_m, pred_mv, stats
 
@@ -583,6 +598,8 @@ def marcar(distrito):
     pred_m, pred_mv, stats = emparejar(frentes, lineas)
     log("Emparejamiento: lineas={} con_eje={} sin_eje={} pares={}".format(
         stats["lineas"], stats["con_eje"], stats["sin_eje"], stats["pares"]))
+    log("Colision nombre/valor: {} frente(s) con MARCA_V 1 -> 3".format(
+        stats.get("mv1_a_3", 0)))
     log("MARCA  calculada: {}".format(distribucion(list(pred_m.values()))))
     log("MARCA_V calculada: {}".format(distribucion(list(pred_mv.values()))))
 
