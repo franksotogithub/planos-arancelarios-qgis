@@ -69,8 +69,10 @@ FC_STYLE_PRED = {
     "equipamiento": lambda n: not _is_lamina_layer(n) and n.startswith("e"),
     "pto_cuadrante": lambda n: _is_lamina_layer(n) and n.startswith("p"),
     "area_verde": lambda n: not _is_lamina_layer(n) and n.startswith("p"),
-    "coord_xy": lambda n: _is_lamina_layer(n) and n.startswith("v"),
-    "coord_xy_pt": lambda n: _is_lamina_layer(n) and n.startswith("m"),
+    # OJO: en SHP/Coord_xy, m120_* = PolyLine (coord_xy) y v120_* = Point
+    # (coord_xy_pt). Estaban invertidos y ambas FC caian en estilo neutro gris.
+    "coord_xy": lambda n: _is_lamina_layer(n) and n.startswith("m"),
+    "coord_xy_pt": lambda n: _is_lamina_layer(n) and n.startswith("v"),
     "manzanas": lambda n: not _is_lamina_layer(n) and n.startswith("m"),
     "asentamiento": lambda n: n.startswith("h"),
     "capa_auxiliar": lambda n: n.startswith("cl"),
@@ -253,34 +255,6 @@ def _fc_geom_types(gpkg):
     return out
 
 
-def _apply_neutral_style(vl):
-    """Estilo neutro fijo para FCs sin capa equivalente en el QGS.
-
-    Evita el símbolo por defecto de QGIS (color arbitrario que cambia entre
-    corridas; en una corrida salió morado en capa_zonifica_poly).
-    """
-    from qgis.core import (
-        QgsMarkerSymbol,
-        QgsLineSymbol,
-        QgsFillSymbol,
-        QgsSingleSymbolRenderer,
-    )
-    gt = vl.geometryType()
-    if gt == 0:
-        sym = QgsMarkerSymbol.createSimple(
-            {"name": "circle", "color": "170,170,170,220", "size": "1.4",
-             "size_unit": "MM"})
-    elif gt == 1:
-        sym = QgsLineSymbol.createSimple(
-            {"color": "150,150,150,200", "width": "0.26", "width_unit": "MM"})
-    else:
-        # polígono: relleno transparente + contorno claro (no tapa nada)
-        sym = QgsFillSymbol.createSimple(
-            {"color": "255,255,255,0", "outline_color": "190,190,190,255",
-             "outline_width": "0.1", "outline_width_unit": "MM"})
-    vl.setRenderer(QgsSingleSymbolRenderer(sym))
-
-
 def _qgs_layer_for_fc(project, fc, pred, geom, used_ids):
     """Capa del QGS (SHP, aún sin reapuntar) cuyo predicado matchea la FC
     y cuyo tipo de geometría coincide. None si no hay."""
@@ -310,7 +284,8 @@ def load_gpkg_layers(project, distrito, lamina):
       2. Si existe capa del QGS cuyo predicado (FC_STYLE_PRED) matchea la FC
          y su geometría coincide -> capa nueva GPKG con renderer y labeling
          CLONADOS de la capa del QGS (clone()).
-      3. Si no hay equivalente -> capa nueva con estilo neutro fijo.
+      3. Si no hay equivalente en el QGS -> la FC NO se muestra (el QGS es
+         la referencia; nada de estilo neutro gris).
 
     Subsets:
       - con campo lamina: (ubigeo=dist AND (lamina=lam OR lamina='' OR lamina IS NULL))
@@ -368,7 +343,7 @@ def load_gpkg_layers(project, distrito, lamina):
 
     root = project.layerTreeRoot()
     used_ids = set()
-    shown, repointed, neutral = [], [], []
+    shown, repointed, ocultas = [], [], []
 
     # Silenciar ruido SQLite de GDAL al combinar subset+leyenda (no fatal)
     gdal.PushErrorHandler("CPLQuietErrorHandler")
@@ -393,11 +368,13 @@ def load_gpkg_layers(project, distrito, lamina):
                     fc_geoms.get(fc), used_ids)
                 if cand is not None:
                     nl = QgsVectorLayer(uri, fc, "ogr")
-                    if nl.isValid():
+                    ok = nl.isValid()
+                    if ok:
                         try:
                             nl.setRenderer(cand.renderer().clone())
                         except Exception:
-                            _apply_neutral_style(nl)
+                            ok = False  # sin renderer fiable -> no se muestra
+                    if ok:
                         lbl = cand.labeling()
                         if lbl is not None:
                             try:
@@ -410,15 +387,14 @@ def load_gpkg_layers(project, distrito, lamina):
                         repointed.append("{}<-{}".format(fc, cand.name()))
                         used_ids.add(cand.id())
 
-            # 3) capa nueva con estilo neutro
+            # 3) sin capa equivalente en el QGS -> la FC NO se muestra.
+            #    El QGS es la referencia: capas ausentes alla (capa_zonifica,
+            #    capa_zonifica_poly, area_empalme, capa_rural, coord_xy lineas)
+            #    salian con estilo neutro gris: "manzanas" grises y puntos
+            #    grises que no van en el plano.
             if vl is None:
-                vl = QgsVectorLayer(uri, fc, "ogr")
-                if not vl.isValid():
-                    log("  WARNING: capa inválida en GPKG: {}".format(fc))
-                    continue
-                _apply_neutral_style(vl)
-                project.addMapLayer(vl, True)
-                neutral.append(fc)
+                ocultas.append(fc)
+                continue
 
             used_ids.add(vl.id())
 
@@ -450,9 +426,9 @@ def load_gpkg_layers(project, distrito, lamina):
     if repointed:
         log("Estilos QGS clonados ({}): {}".format(
             len(repointed), ", ".join(sorted(repointed))))
-    if neutral:
-        log("Capas con estilo neutro ({}): {}".format(
-            len(neutral), ", ".join(sorted(neutral))))
+    if ocultas:
+        log("Capas ocultas - sin equivalente en el QGS ({}): {}".format(
+            len(ocultas), ", ".join(sorted(ocultas))))
     if vecinos:
         log("Vecinos visibles: {}".format(", ".join(vecinos)))
     return shown

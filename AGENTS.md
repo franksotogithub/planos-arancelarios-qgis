@@ -120,10 +120,17 @@ QGIS no fallen con `unable to open database file`.
 2. **Oculta todo lo que no sea GPKG** (SHPs viejos del QGS, Google Satellite, io_recorrido)
 3. Detecta láminas desde el GPKG (`SELECT DISTINCT lamina FROM area_cuadrante WHERE ubigeo=X`)
 4. `load_gpkg_layers`: carga cada FC del GPKG con:
-   - **Subset**: capas con `lamina` → `(ubigeo=dist AND lamina=lam) OR ubigeo IN (dist,vecinos)`
-     (propia filtrada por lámina; **vecinos visibles** = alrededores)
+   - **Subset** (capas con `lamina`): `(ubigeo=dist AND (lamina=lam OR lamina='' OR lamina IS NULL))`
+     `[OR ubigeo IN (vecinos)]` — el distrito propio **nunca** va en el IN
+     (anulaba el filtro de lámina y entraban líneas de otras láminas);
+     `lamina=''` = capas distritales (manzanas, capa_*, ...) completas.
    - Capas sin lamina → `ubigeo IN (dist, vecinos)`
-   - Estilo copiado del SHP equivalente del QGS (`exportNamedStyle`/`importNamedStyle`)
+   - **Estilo clonado del SHP equivalente del QGS** (`renderer.clone()` +
+     `labeling.clone()`; ver `FC_STYLE_PRED` — ojo: `m120_*`=línea→coord_xy,
+     `v120_*`=punto→coord_xy_pt)
+   - **Sin capa equivalente en el QGS → la FC NO se muestra** (el QGS es la
+     referencia; nada de estilo neutro gris). Hoy ocultas: `area_empalme`,
+     `capa_rural`, `capa_zonifica`, `capa_zonifica_poly`, `coord_xy` (líneas)
    - `gdal.PushErrorHandler(CPLQuietErrorHandler)` alrededor (evita ruido SQLite)
 5. Extent = bbox de `area_cuadrante` (ubigeo+lamina) + margen 5%
 6. Carga `PLANO_ARANCELARIO.qpt` vía `QgsPrintLayout.loadFromTemplate(doc, ctx, True)`
