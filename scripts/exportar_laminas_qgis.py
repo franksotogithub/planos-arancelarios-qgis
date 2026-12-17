@@ -40,11 +40,33 @@ GPKG_POR_DISTRITO_DIR = os.path.join(DATA_DIR, "por_distrito")
 # Benchmark 62 distritos: por-distrito es 13.9% más rápido en export PDF
 GPKG_MODE = "por_distrito"
 
-# Pin OGR al GPKG (los GPKGs están en journal_mode=WAL; sin un handle abierto
+# Pines OGR al GPKG (los GPKGs están en journal_mode=WAL; sin un handle abierto
 # que mantenga vivo el ciclo -wal/-shm, los providers de QGIS fallan con
-# "unable to open database file" al crear varias capas sobre el mismo archivo)
-_GPKG_PIN = None
-_GPKG_PIN_PATH = ""
+# "unable to open database file" al crear varias capas sobre el mismo archivo).
+# Uno por archivo: propio + GPKGs de los vecinos.
+_GPKG_PINS = {}
+
+
+def _pin_gpkg(gpkg):
+    """Fija journal_mode=WAL y mantiene un dataset OGR abierto (pin) del GPKG.
+
+    Con journal_mode=DELETE, GDAL abre en "nolock" (sin locks) y el labeling
+    falla silenciosamente -> PDF sin números de cuadrante/labels del mapa.
+    Con WAL los opens nolock fallan y GDAL usa la ruta con locks -> correcto.
+    Idempotente: si ya está pineado, no hace nada.
+    """
+    from osgeo import ogr
+    if gpkg in _GPKG_PINS and _GPKG_PINS[gpkg] is not None:
+        return
+    try:
+        import sqlite3
+        con = sqlite3.connect(gpkg, timeout=10)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.close()
+    except Exception as e:
+        log("  WARNING: no se pudo fijar journal_mode=WAL ({}): {}".format(
+            gpkg, e))
+    _GPKG_PINS[gpkg] = ogr.Open(gpkg)
 
 # Evitar FutureWarning de GDAL 3.x sobre UseExceptions
 try:
@@ -235,6 +257,16 @@ def layer_src(lyr):
         return ""
 
 
+def _src_es_fc(src, uri):
+    """True si el source de una capa apunta exactamente a esa URI de GPKG.
+
+    Match del token layername exacto: un startswith simple confundiría
+    `|layername=coord_xy` con `|layername=coord_xy_pt`. El sufijo `|...`
+    (p. ej. `|subset=...` que QGIS agrega al source) se acepta.
+    """
+    return src == uri or src.startswith(uri + "|")
+
+
 def _fc_geom_types(gpkg):
     """{fc: qgs geometry type} (0=punto, 1=línea, 2=polígono) desde el GPKG."""
     from osgeo import ogr
@@ -286,12 +318,16 @@ def load_gpkg_layers(project, distrito, lamina):
          CLONADOS de la capa del QGS (clone()).
       3. Si no hay equivalente en el QGS -> la FC NO se muestra (el QGS es
          la referencia; nada de estilo neutro gris).
+      4. Ademas, en modo por_distrito se crean capas extra con las FCs
+         visibles de los GPKGs de los vecinos (mismo estilo clonado,
+         subset ubigeo del vecino) para dibujar el alrededor.
 
     Subsets:
       - con campo lamina: (ubigeo=dist AND (lamina=lam OR lamina='' OR lamina IS NULL))
-        [OR ubigeo IN (vecinos)]
+        [OR ubigeo IN (vecinos)]   (vecinos = UBIGEOS resueltos desde
+        metadata/{VECINO}.json; en metadata vienen como nombres)
         El distrito propio NUNCA entra en el IN: anularia el filtro de lamina
-        y se dibujarian lineas de otras laminas dentro del extent.
+        y se dibujarian lineas de otras laminas en el extent.
         Las features con lamina='' son distritales (manzanas, capa_*, ...) y
         deben mostrarse completas.
       - sin lamina: ubigeo IN (dist, vecinos)
@@ -305,9 +341,22 @@ def load_gpkg_layers(project, distrito, lamina):
     meta = load_metadata(distrito)
     ubigeo = meta["ubigeo"]
     lam = lamina.replace("-", "").upper()
-    vecinos = meta.get("vecinos") or []
-    vecinos = [v.upper() for v in vecinos if v.upper() != ubigeo]
 
+    # Vecinos: en metadata/*.json son NOMBRES ("MANCORA") pero el subset
+    # compara contra el campo ubigeo ("200706") -> resolver nombre->ubigeo
+    # via metadata/{VECINO}.json (si falta, se omite con warning).
+    # Se guardan (nombre, ubigeo): el nombre para la ruta del GPKG
+    # (data/por_distrito/{NOMBRE}.gpkg) y el ubigeo para los subsets.
+    vecinos_res = []
+    for v in [v.upper() for v in (meta.get("vecinos") or [])
+              if v.upper() != ubigeo]:
+        try:
+            vu = load_metadata(v)["ubigeo"]
+            if vu and vu != ubigeo:
+                vecinos_res.append((v, vu))
+        except SystemExit:
+            log("  WARNING: sin metadata para el vecino {} (omitido)".format(v))
+    vecinos = [vu for _, vu in vecinos_res]
     # Lista SQL de ubigeos visibles: distrito actual + vecinos
     visibles = [ubigeo] + vecinos
     in_list = ", ".join("'{}'".format(v) for v in visibles)
@@ -315,26 +364,8 @@ def load_gpkg_layers(project, distrito, lamina):
     # Descubrir FCs del GPKG + geometrías
     from osgeo import ogr
 
-    # Forzar journal_mode=WAL antes de abrir nada.
-    # Con journal_mode=DELETE, GDAL abre el GPKG en "nolock" (sin locks) y el
-    # labeling falla silenciosamente -> PDF sin números de cuadrante/labels
-    # del mapa. Con WAL los opens nolock fallan y GDAL usa la ruta con locks
-    # -> labels correctos. (Cada export alterna el modo; este fix lo fija.)
-    try:
-        import sqlite3
-        con = sqlite3.connect(gpkg, timeout=10)
-        con.execute("PRAGMA journal_mode=WAL")
-        con.close()
-    except Exception as e:
-        log("  WARNING: no se pudo fijar journal_mode=WAL: {}".format(e))
-
-    # Pin del GPKG: mantiene abierto un dataset OGR para que el WAL no rompa
-    # las conexiones de los providers de las capas creadas a continuación.
-    global _GPKG_PIN, _GPKG_PIN_PATH
-    if _GPKG_PIN is None or _GPKG_PIN_PATH != gpkg:
-        _GPKG_PIN = None
-        _GPKG_PIN = ogr.Open(gpkg)
-        _GPKG_PIN_PATH = gpkg
+    # WAL + pin del GPKG propio (ver _pin_gpkg)
+    _pin_gpkg(gpkg)
 
     ds = ogr.Open(gpkg)
     fc_names = [ds.GetLayer(i).GetName() for i in range(ds.GetLayerCount())]
@@ -352,9 +383,11 @@ def load_gpkg_layers(project, distrito, lamina):
             uri = "{}|layername={}".format(gpkg, fc)
             vl = None
 
-            # 1) ¿alguna capa ya apunta a esta FC?
+            # 1) ¿alguna capa ya apunta a esta FC del GPKG PROPIO?
+            #    (match exacto del token layername; ver _src_es_fc)
+            prefijo = "{}|layername={}".format(gpkg, fc)
             for lyr in project.mapLayers().values():
-                if "|layername={}".format(fc) in layer_src(lyr):
+                if _src_es_fc(layer_src(lyr), prefijo):
                     vl = lyr
                     break
 
@@ -422,7 +455,71 @@ def load_gpkg_layers(project, distrito, lamina):
     finally:
         gdal.PopErrorHandler()
 
+    # 4) Capas de los GPKGs de los vecinos (alrededores).
+    #    En modo por_distrito los datos del vecino NO están en el GPKG propio:
+    #    se crea una capa extra por FC visible, con el MISMO estilo clonado y
+    #    subset solo por ubigeo del vecino (alrededores sin filtro de lámina).
+    #    En modo single los rows del vecino ya están en el archivo y entran
+    #    por el "OR ubigeo IN (vecinos)" del subset de arriba.
+    shown_vec = []
+    if vecinos_res and GPKG_MODE == "por_distrito":
+        for vnom, vu in vecinos_res:
+            vg = os.path.join(GPKG_POR_DISTRITO_DIR, "{}.gpkg".format(vnom))
+            if not os.path.exists(vg):
+                log("  WARNING: GPKG del vecino {} no encontrado: {}".format(
+                    vnom, vg))
+                continue
+            _pin_gpkg(vg)
+            vds = ogr.Open(vg)
+            vfc_names = [vds.GetLayer(i).GetName()
+                         for i in range(vds.GetLayerCount())]
+            vds = None
+            for fc in list(shown):
+                if fc not in vfc_names:
+                    continue
+                uri_v = "{}|layername={}".format(vg, fc)
+                vl_v = None
+                for lyr in project.mapLayers().values():
+                    if _src_es_fc(layer_src(lyr), uri_v):
+                        vl_v = lyr
+                        break
+                if vl_v is None:
+                    # estilo: clone de la capa propia equivalente
+                    propias = [l for l in project.mapLayers().values()
+                               if _src_es_fc(
+                                   layer_src(l),
+                                   "{}|layername={}".format(gpkg, fc))]
+                    if not propias:
+                        continue
+                    nl = QgsVectorLayer(uri_v, "{}_{}".format(fc, vu), "ogr")
+                    if not nl.isValid():
+                        continue
+                    try:
+                        nl.setRenderer(propias[0].renderer().clone())
+                    except Exception:
+                        continue
+                    lbl = propias[0].labeling()
+                    if lbl is not None:
+                        try:
+                            nl.setLabeling(lbl.clone())
+                            nl.setLabelsEnabled(propias[0].labelsEnabled())
+                        except Exception:
+                            pass
+                    project.addMapLayer(nl, True)
+                    vl_v = nl
+                try:
+                    vl_v.setSubsetString("ubigeo = '{}'".format(vu))
+                except Exception:
+                    pass
+                node = root.findLayer(vl_v)
+                if node:
+                    node.setItemVisibilityChecked(True)
+                shown_vec.append("{}({})".format(fc, vu))
+
     log("Capas GPKG visibles ({}): {}".format(len(shown), ", ".join(sorted(shown))))
+    if shown_vec:
+        log("Capas de vecinos ({}): {}".format(
+            len(shown_vec), ", ".join(sorted(shown_vec))))
     if repointed:
         log("Estilos QGS clonados ({}): {}".format(
             len(repointed), ", ".join(sorted(repointed))))
@@ -430,7 +527,7 @@ def load_gpkg_layers(project, distrito, lamina):
         log("Capas ocultas - sin equivalente en el QGS ({}): {}".format(
             len(ocultas), ", ".join(sorted(ocultas))))
     if vecinos:
-        log("Vecinos visibles: {}".format(", ".join(vecinos)))
+        log("Vecinos (ubigeos): {}".format(", ".join(vecinos)))
     return shown
 
 
@@ -741,9 +838,8 @@ def main():
         log("\nListo: {}/{} PDFs".format(ok, len(results)))
         return 0 if ok == len(results) else 1
     finally:
-        global _GPKG_PIN, _GPKG_PIN_PATH
-        _GPKG_PIN = None
-        _GPKG_PIN_PATH = ""
+        global _GPKG_PINS
+        _GPKG_PINS.clear()
         from qgis.core import QgsApplication
         QgsApplication.exitQgis()
 

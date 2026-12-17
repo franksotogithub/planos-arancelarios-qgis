@@ -181,22 +181,24 @@ los previos a la reescritura de paths.
 - `ubigeo`: 6 dígitos INEI (derivado del filename: `m1201010`→`120101`)
 - `vecinos`: distritos visibles como alrededores en el export
   (LAGUNAS: `["MANCORA"]`; PUCYURA: `["MANCORA","COCACHACRA"]`; HUANCAYO: `[]`)
-- En GPKG por-distrito: los vecinos se resuelven con subset
-  `ubigeo IN (dist, vecinos)` (los vecinos deben tener su propio GPKG)
 
-### ⚠ PENDIENTE: `vecinos` no funciona (nombres ≠ ubigeos)
+### Vecinos (implementado)
 
-- En `metadata/*.json` los vecinos son **nombres** (`"MANCORA"`), pero el
-  subset los compara contra el campo `ubigeo` (`'200706'`) → **nunca matchean**.
-- Además, en modo `por_distrito` los datos del vecino **no están en el GPKG**
-  (`LAGUNAS.gpkg` solo contiene `140107`): aunque se arregle el ubigeo, el
-  alrededor no se dibuja hasta cargar también el GPKG del vecino (o usar
-  `--gpkg-mode single`, donde sí están todos los distritos — pero ahí sigue
-  fallando el nombre vs ubigeo).
-- Afecta: LAGUNAS (`["MANCORA"]`), PUCYURA (`["MANCORA","COCACHACRA"]`).
-  HUANCAYO no tiene vecinos → sus PDFs no se ven afectados.
-- Fix futuro: resolver nombre→ubigeo vía `metadata/{VECINO}.json`
-  (`MANCORA.json` → `200706`) y abrir/cargar también los GPKGs de los vecinos.
+- En `metadata/*.json` los vecinos son **nombres** (`"MANCORA"`); el export
+  los resuelve a **ubigeo** (`200706`) vía `metadata/{VECINO}.json` antes de
+  armar los subsets (si falta la metadata del vecino, se omite con warning).
+- Modo `por_distrito`: los datos del vecino no están en el GPKG propio, así
+  que `load_gpkg_layers` crea **capas extra** por FC visible con las capas
+  del GPKG del vecino (`data/por_distrito/{VECINO}.gpkg`), con el mismo
+  estilo clonado y subset `ubigeo='{vecino}'` (alrededores sin filtro de
+  lámina). Capa propia = `{fc}`; capa de vecino = `{fc}_{ubigeo}`.
+- Modo `single`: no hay capas extra — los rows del vecino entran por el
+  `OR ubigeo IN (vecinos)` del subset (ya con ubigeos correctos).
+- `step1` (reusar capa existente) matchea por **prefijo exacto** del GPKG
+  propio (`{propio.gpkg}|layername={fc}`) para no confundir las capas de
+  los vecinos con la propia.
+- WAL + pin OGR (`_pin_gpkg`) se aplica a **cada** GPKG abierto (propio y
+  de vecinos); ver gotcha WAL/nolock en Comandos.
 
 ## Láminas por distrito (actual)
 
