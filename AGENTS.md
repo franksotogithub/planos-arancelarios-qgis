@@ -27,6 +27,7 @@ planos-arancelarios-qgis/
 ├── scripts/
 │   ├── migrar_a_gpkg.py       SHP → GPKG único (una vez / al actualizar SHP)
 │   ├── build_per_district.py  SHP → GPKGs por-distrito
+│   ├── marcar_frentes.py      MARCA/MARCA_V + VAL_V2027 (reglas de label)
 │   ├── migrar.cmd             Wrapper migración
 │   ├── exportar_laminas_qgis.py  Script PyQGIS (headless) — lee GPKG por-distrito
 │   ├── benchmark_export.py    Benchmark único vs por-distrito
@@ -80,6 +81,10 @@ scripts\exportar.cmd --distrito HUANCAYO --lamina A1 --gpkg-mode single  (usar G
 :: 4) Tests (pytest, python del sistema; HUANCAYO/LAGUNAS/PUCYURA = 9 láminas)
 scripts\test.cmd            :: valida los PDFs existentes en salida\ (rápido)
 scripts\test.cmd --full     :: además re-exporta las 9 láminas (~35 s)
+
+:: 5) MARCA/MARCA_V + VAL_V2027 (PyQGIS: python-qgis-ltr.bat)
+bin\python-qgis-ltr.bat scripts\marcar_frentes.py --distrito "RICARDO PALMA"
+bin\python-qgis-ltr.bat scripts\marcar_frentes.py --add-val-2027 --all
 ```
 
 Salida: `salida/{DISTRITO}_{LAMINA}.pdf` (300 DPI).
@@ -199,6 +204,34 @@ los previos a la reescritura de paths.
   los vecinos con la propia.
 - WAL + pin OGR (`_pin_gpkg`) se aplica a **cada** GPKG abierto (propio y
   de vecinos); ver gotcha WAL/nolock en Comandos.
+
+### MARCA / MARCA_V + VAL_V2027 (`scripts/marcar_frentes.py`)
+
+Los QGS etiquetan `manzanas` con reglas que dependen de estos campos:
+`MARCA != 2` → etiqueta de **VALOR** (`VAL_V2027`); `MARCA_V != 2` →
+etiqueta de **NOMBRE de vía** (`TIPO || ' ' || NOMBRE`).
+
+- **`VAL_V2027`**: columna que usan los QGS pero solo la traían
+  HUANCAYO/LAGUNAS/PUCYURA; `--add-val-2027 --all` la agrega (copia de
+  `VAL_V2026`) a los SHP y GPKGs que faltan (32 con manzanas).
+- **Regla de emparejamiento** (frentes enfrentados: lados A/B del mismo eje
+  vial con rangos proyectados solapados; referencia:
+  `asignar_marca` de planos-arancelarios):
+  - `MARCA` (valor): `VAL_V2027` iguales ≠ 0 → `A=1, B=2`
+    (**2 = ocultar: el valor del frente es igual al del frente enfrentado**);
+    distintos → `3,3`; sin eje → `3`; valor 0/NULL → `NULL`.
+  - `MARCA_V` (nombre): `TIPO+NOMBRE` iguales (NOMBRE ≠ vacío/"S/N") →
+    `A=1, B=2`; distintos → `3,3`; sin eje → `3`; sin nombre → `NULL`.
+- Los ejes de la GDB (`eje_vial`) pueden venir **fragmentados** (p. ej.
+  RICARDO PALMA: 15 453 piezas) → se disuelven con `unaryUnion` antes de
+  emparejar; si no, los rangos son degenerados y salen **0 pares**.
+- La GDB está en **WGS84** y el GPKG en UTM → `leer_ejes` reproyecta.
+- Escritura en **SHP (DBF) y GPKG** (así un rebuild desde SHP no pierde
+  los valores). Gotchas de escritura: GPKG solo vía **OGR update** (los
+  triggers rtree llaman `ST_IsEmpty`, que sqlite3 plano no tiene) y usar
+  **`SetFieldNull`** (no `UnsetField`, que revienta el bind en GPKG).
+- Correr con `python-qgis-ltr.bat` (necesita osgeo + qgis.core); verificar
+  el resultado exportando el distrito y revisando valores/nombres en el PDF.
 
 ## Láminas por distrito (actual)
 
