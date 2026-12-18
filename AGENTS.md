@@ -227,6 +227,12 @@ etiqueta de **NOMBRE de vía** (`TIPO || ' ' || NOMBRE`).
     frente pasa a **`MARCA_V=3`** (nombre al otro lado, −3.4 mm). Solo
     afecta la combinación1+1 (RICARDO PALMA:15 frentes); `MV=1` con
     `MARCA=3` queda (anclas a3.1 mm) y sin valor tampoco cambia.
+- **Estado (rollout)**: recalculado en **todos los distritos con `manzanas`**
+  (29 + RICARDO PALMA; ~130 s en total, LIMA el más lento con ~99 s por
+  465k frentes). Excluidos: `HUANCAYO/LAGUNAS/PUCYURA` (conservan sus
+  valores originales de origen, PDFs aprobados intactos). GPKGs sin capa
+  `manzanas` se saltan. Verificación: spot-check CANTA (valores + nombres
+  visibles) + `test.cmd --full` 12/12.
 - Los ejes de la GDB (`eje_vial`) pueden venir **fragmentados** (p. ej.
   RICARDO PALMA: 15 453 piezas) → se disuelven con `unaryUnion` antes de
   emparejar; si no, los rangos son degenerados y salen **0 pares**.
